@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Fabric Capacity Metrics Simulator</title>
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <header>
+    <div class="container header-flex">
+      <div class="header-title-block">
+        <img src="assets/Fabric_256.svg" alt="Fabric logo" class="fabric-logo" />
+        <h2 class="main-title">Fabric Capacity Metrics Simulator</h2>
+      </div>
+    </div>
+  </header>
+
+  <section class="description-section">
+    <div class="container">
+      <p>
+        This tool simulates and visualizes Microsoft Fabric capacity usage over time. Adjust parameters to see how interactive and background workloads consume capacity, and how different SKUs affect available compute units (CUs) and policy thresholds.
+      </p>
+    </div>
+  </section>
+
+  <section id="parameters-section">
+    <div class="container">
+      <div class="parameters-grid-horizontal">
+        <div class="parameters-col-horizontal">
+          <div class="parameters-title-row">
+            <h4>Display</h4>
+            <div class="display-inline-controls">
+              <div class="control-block">
+                <label>Start time</label>
+                <input type="time" id="startTime" value="10:00" />
+              </div>
+              <div class="control-block">
+                <label>Intervals (30s)</label>
+                <input type="number" id="nPoints" min="10" max="2880" step="10" value="60" />
+              </div>
+              <div class="control-block">
+                <label>Graph display mode</label>
+                <select id="mode">
+                  <option value="val">Values</option>
+                  <option value="pct">%</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="parameters-col-horizontal">
+          <div class="parameters-title-row">
+            <h4>Capacity</h4>
+            <div class="display-inline-controls">
+              <div class="control-block">
+                <label>SKU (Fx)</label>
+                <select id="sku">
+                  <option value="2">F2</option>
+                  <option value="4">F4</option>
+                  <option value="8">F8</option>
+                  <option value="16">F16</option>
+                  <option value="32">F32</option>
+                  <option value="64">F64</option>
+                  <option value="128">F128</option>
+                  <option value="256">F256</option>
+                  <option value="512">F512</option>
+                  <option value="1024">F1024</option>
+                  <option value="2048">F2048</option>
+                </select>
+              </div>
+              <div class="cap-info-block">
+                <label class="cap-info-label" for="capInfo">Provided CUs per time period</label>
+                <div id="capInfo" class="cap-info-card"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <main class="container" style="flex:1 0 auto;">
+    <div id="table-container">
+      <table id="matrix"></table>
+    </div>
+    <div id="chart-container">
+      <canvas id="chart"></canvas>
+    </div>
+  </main>
+
+  <footer>Vibecodé avec GPT-4.1 par Les Gentils Développeurs Data Platform</footer>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
