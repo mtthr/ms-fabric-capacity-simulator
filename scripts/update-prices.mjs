@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+// Refreshes assets/prices.js from the public Azure Retail Prices API.
+// Usage: node scripts/update-prices.mjs   (Node >= 18, no dependency) — run by hand when needed.
+//
+// Meters used (serviceName = "Microsoft Fabric"):
+//   - Pay-as-you-go : "Power BI Capacity Usage CU" (type Consumption, price per CU-hour).
+//     Every "<workload> Capacity Usage CU" meter of a region carries the same CU-hour rate;
+//     this one exists in every region, so it serves as the reference.
+//   - Reservation   : "Fabric Capacity CU" (type Reservation), price per CU for the whole term
+//     (1 Year or 3 Years).
+import { writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const API = "https://prices.azure.com/api/retail/prices";
+const CURRENCIES = ["EUR"];
+const PAYG_METER = "Power BI Capacity Usage CU";
+const RES_METER = "Fabric Capacity CU";
+
+// Only European regions are kept (France first).
+const EUROPE = new Set(["francecentral", "francesouth", "westeurope", "northeurope", "germanywestcentral", "germanynorth", "swedencentral", "norwayeast", "norwaywest", "switzerlandnorth", "switzerlandwest", "italynorth", "polandcentral", "spaincentral", "uksouth", "ukwest", "belgiumcentral", "austriaeast", "denmarkeast"]);
+
+const REGION_NAMES = {
+  australiaeast: "Australia East", australiasoutheast: "Australia Southeast", austriaeast: "Austria East",
+  belgiumcentral: "Belgium Central", brazilsouth: "Brazil South", canadacentral: "Canada Central",
+  canadaeast: "Canada East", centralindia: "Central India", centralus: "Central US", chilecentral: "Chile Central",
+  denmarkeast: "Denmark East", eastasia: "East Asia", eastus: "East US", eastus2: "East US 2",
+  francecentral: "France Central", francesouth: "France South", germanynorth: "Germany North",
+  germanywestcentral: "Germany West Central", indonesiacentral: "Indonesia Central", israelcentral: "Israel Central",
+  israelnorthwest: "Israel Northwest", italynorth: "Italy North", japaneast: "Japan East", japanwest: "Japan West",
+  koreacentral: "Korea Central", koreasouth: "Korea South", malaysiawest: "Malaysia West",
+  mexicocentral: "Mexico Central", newzealandnorth: "New Zealand North", northcentralus: "North Central US",
+  northeurope: "North Europe", norwayeast: "Norway East", norwaywest: "Norway West", polandcentral: "Poland Central",
+  qatarcentral: "Qatar Central", southafricanorth: "South Africa North", southafricawest: "South Africa West",
+  southcentralus: "South Central US", southeastasia: "Southeast Asia", southindia: "South India",
+  spaincentral: "Spain Central", swedencentral: "Sweden Central", switzerlandnorth: "Switzerland North",
+  switzerlandwest: "Switzerland West", taiwannorth: "Taiwan North", taiwannorthwest: "Taiwan Northwest",
+  uaecentral: "UAE Central", uaenorth: "UAE North", uksouth: "UK South", ukwest: "UK West",
+  usgovtexas: "US Gov Texas", usgovvirginia: "US Gov Virginia", westcentralus: "West Central US",
+  westeurope: "West Europe", westindia: "West India", westus: "West US", westus2: "West US 2", westus3: "West US 3",
+};
+
+async function fetchAll(filter, currency) {
+  let url = `${API}?currencyCode='${currency}'&$filter=${encodeURIComponent(filter)}`;
+  const items = [];
+  while (url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText} on ${url}`);
+    const body = await res.json();
+    items.push(...body.Items);
+    url = body.NextPageLink;
+  }
+  return items;
+}
+
+const regions = {};
+const region = (id, loc) =>
+  (regions[id] ??= { id, name: REGION_NAMES[id] || loc || id, payg: {}, r1y: {}, r3y: {} });
+
+for (const cur of CURRENCIES) {
+  const payg = await fetchAll(
+    `serviceName eq 'Microsoft Fabric' and meterName eq '${PAYG_METER}' and type eq 'Consumption'`, cur);
+  for (const it of payg) if (it.armRegionName) region(it.armRegionName, it.location).payg[cur] = it.retailPrice;
+
+  const res = await fetchAll(
+    `serviceName eq 'Microsoft Fabric' and meterName eq '${RES_METER}' and type eq 'Reservation'`, cur);
+  for (const it of res) {
+    if (!it.armRegionName) continue;
+    const r = region(it.armRegionName, it.location);
+    if (it.reservationTerm === "1 Year") r.r1y[cur] = it.retailPrice;
+    if (it.reservationTerm === "3 Years") r.r3y[cur] = it.retailPrice;
+  }
+}
+
+const list = Object.values(regions)
+  .filter((r) => r.payg.EUR && EUROPE.has(r.id))
+  .sort((a, b) => (b.id.startsWith("france") - a.id.startsWith("france")) || a.name.localeCompare(b.name));
+if (list.length < 10) throw new Error(`Only ${list.length} regions found, refusing to overwrite prices.js`);
+
+const data = {
+  source: "Azure Retail Prices API (prices.azure.com)",
+  retrievedAt: new Date().toISOString().slice(0, 10),
+  unit: { payg: "per CU-hour", r1y: "per CU, 1-year term", r3y: "per CU, 3-year term" },
+  overageMultiplier: 3,
+  scope: "Europe",
+  currency: "EUR",
+  regions: list,
+};
+
+const out = `// Generated by scripts/update-prices.mjs — do not edit by hand.
+// ${data.source}, retrieved ${data.retrievedAt}. List prices, excl. taxes and EA/CSP discounts.
+(function (root) {
+  const FABRIC_PRICES = ${JSON.stringify(data, null, 1)};
+  if (typeof module !== "undefined" && module.exports) module.exports = FABRIC_PRICES;
+  else root.FABRIC_PRICES = FABRIC_PRICES;
+})(typeof globalThis !== "undefined" ? globalThis : this);
+`;
+const target = join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "prices.js");
+writeFileSync(target, out);
+console.log(`Wrote ${list.length} regions to ${target}`);
