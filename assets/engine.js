@@ -232,6 +232,7 @@
   function opsToInputs(ops, startHHMM, n) {
     const inter = new Float64Array(n), back = new Float64Array(n);
     const backRuntime = new Float64Array(n); // background consumption while the job runs (no smoothing)
+    const events = []; // { tp, kind, name, cus } — background completions and interactive starts
     const t0 = hhmmToMin(startHHMM);
     for (const op of ops || []) {
       if (op.enabled === false) continue;
@@ -246,16 +247,18 @@
         const durTp = Math.max(1, Math.round(dur * 2));
         if (op.kind === "background") {
           const endTp = startTp + durTp - 1;
-          if (endTp < n) back[endTp] += cu * dur * 60;
+          if (endTp < n) { back[endTp] += cu * dur * 60; events.push({ tp: endTp, kind: "background", name: op.name || "Background job", cus: cu * dur * 60 }); }
           for (let k = startTp; k < Math.min(n, startTp + durTp); k++) backRuntime[k] += (cu * dur * 60) / durTp;
         } else {
+          if (startTp < n) events.push({ tp: startTp, kind: "interactive", name: op.name || "Interactive load", cu });
           for (let k = startTp; k < Math.min(n, startTp + durTp); k++) inter[k] += cu * TP_SECONDS;
         }
         if (!rep) break;
         rel += rep;
       }
     }
-    return { inter, back, backRuntime };
+    events.sort((a, b) => a.tp - b.tp);
+    return { inter, back, backRuntime, events };
   }
 
   function hhmmToMin(s) {
@@ -265,7 +268,7 @@
 
   const api = {
     TP_SECONDS, W10, W60, W24, INTER_MIN, INTER_MAX, SKUS, STATE, STATE_LABELS,
-    simulate, recommendSku, opsToInputs, hhmmToMin,
+    simulate, recommendSku, opsToInputs, hhmmToMin, interactiveWindow,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.FabricEngine = api;

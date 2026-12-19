@@ -44,7 +44,7 @@
         { name: "Report users", kind: "interactive", start: "08:00", durationMin: 540, cu: 4 },
       ],
     },
-    blank: { name: "Blank (type values in the table)", sku: 2, start: "10:00", n: 60, ops: [] },
+    blank: { name: "Blank (type values in the table)", sku: 2, start: "10:00", n: 120, ops: [] },
   };
 
   const DEFAULTS = {
@@ -160,6 +160,8 @@
     x: svg('<path d="M4 4l8 8M12 4l-8 8"/>', 12),
     first: svg('<path d="M11 4L7 8l4 4M5 4v8"/>'), prev: svg('<path d="M10 4L6 8l4 4"/>'),
     next: svg('<path d="M6 4l4 4-4 4"/>'), last: svg('<path d="M5 4l4 4-4 4M11 4v8"/>'),
+    play: svg('<path d="M5 3.5v9l7.5-4.5z" fill="currentColor"/>'),
+    pause: svg('<path d="M5 3.5v9M11 3.5v9" stroke-width="2.2"/>'),
     menu: svg('<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>'),
     link: svg('<path d="M6.5 9.5l3-3M7 4.5l1-1a2.8 2.8 0 014 4l-1 1M9 11.5l-1 1a2.8 2.8 0 01-4-4l1-1"/>', 13),
     down: svg('<path d="M8 2.5v8M4.5 7L8 10.5 11.5 7M3 13.5h10"/>', 13),
@@ -174,10 +176,11 @@
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   // ── Simulation ──────────────────────────────────────────
-  let result = null, recommended = null, rawBack = null;
+  let result = null, recommended = null, rawBack = null, events = [];
 
   function inputs() {
-    const { inter, back, backRuntime } = E.opsToInputs(state.ops, state.start, state.n);
+    const { inter, back, backRuntime, events: ev } = E.opsToInputs(state.ops, state.start, state.n);
+    events = ev;
     // a value typed in the table replaces the scenario value of that timepoint
     for (const [k, v] of Object.entries(state.manual.i)) if (+k < state.n) inter[+k] = Math.max(0, +v || 0);
     for (const [k, v] of Object.entries(state.manual.b)) if (+k < state.n) {
@@ -209,18 +212,14 @@
       `<option value="custom" disabled>Custom</option>`;
     $("sku").innerHTML = E.SKUS.map((s) => `<option value="${s}">F${s}</option>`).join("");
     $("region").innerHTML = PRICES.regions.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join("");
-    $("stateLegend").innerHTML = `<span class="muted">Status</span>` + STATE_NAMES.map((n, i) => `<span><i class="dot" style="background:var(${STATE_VARS[i]})"></i>${n}</span>`).join("");
+    $("stateLegend").innerHTML = STATE_NAMES.map((n, i) => i === 0 ? "" : `<span><i class="dot" style="background:var(${STATE_VARS[i]})"></i>${n}</span>`).join("");
   }
 
   function syncControls() {
     $("preset").value = PRESETS[state.preset] ? state.preset : "custom";
     $("sku").value = String(state.sku);
     $("startTime").value = state.start;
-    const hz = $("horizon");
-    if (![...hz.options].some((o) => +o.value === state.n)) {
-      hz.insertAdjacentHTML("beforeend", `<option value="${state.n}">${duration(state.n / 2)}</option>`);
-    }
-    hz.value = String(state.n);
+    setSegmented("horizon", String(state.n));
     $("optAdaptive").checked = state.smoothing === "adaptive";
     $("optThrottle").checked = state.throttle;
     $("optSurge").checked = state.surge.on;
@@ -245,7 +244,7 @@
       [s, "CU / s"], [s * 30, "CU·s / 30 s"],
       [s * 600, "CU·s / 10 min"], [s * 24, "CU·h / day"],
     ].map(([v, l]) => `<div><b>${compact(v)}</b><span>${l}</span></div>`).join("");
-    $("capNote").innerHTML = (s >= 64 ? "Free Power BI viewers (no Pro licence needed to view content)." : "Viewers need a Power BI Pro / PPU licence.");
+
   }
 
   // ── Summary: verdict + threshold meters ────────────────
@@ -257,10 +256,6 @@
   function argmax(arr) { let m = -Infinity, k = 0; for (let i = 0; i < arr.length; i++) if (arr[i] > m) { m = arr[i]; k = i; } return k; }
   // 100 % sits in the middle of the track; 200 % at 3/4, 400 % at 7/8…
   const meterPos = (v) => (v <= 1 ? v * 50 : 50 + 50 * (1 - 1 / v));
-  function paygMonthly(sku) {
-    const r = PRICES.regions.find((x) => x.id === state.region) || PRICES.regions[0];
-    return r.payg[state.cur] * sku * 730;
-  }
 
   function renderSummary() {
     const s = result.summary, sku = state.sku, w = s.worstState;
@@ -289,9 +284,7 @@
     if (recommended == null) rec = `<span class="muted">Even F8192 cannot absorb this demand without throttling.</span>`;
     else if (recommended === sku) rec = `<span class="ok-text">F${sku} is the smallest SKU that never throttles.</span>`;
     else {
-      const diff = paygMonthly(recommended) - paygMonthly(sku);
-      rec = `<span>${recommended > sku ? "Smallest SKU without throttling" : "A smaller SKU is enough"}: <b>F${recommended}</b>` +
-        ` <span class="muted">· ${diff > 0 ? "+" : "−"}${money(Math.abs(diff))}/mo pay-as-you-go</span></span>` +
+      rec = `<span>${recommended > sku ? "Smallest SKU without throttling" : "A smaller SKU is enough"}: <b>F${recommended}</b></span>` +
         `<button class="btn primary" data-apply-sku="${recommended}">Switch to F${recommended}</button>`;
     }
 
@@ -299,11 +292,11 @@
     const meter = (label, sub, v, arr, stateIdx, tab) => {
       const o = above(arr, 1), over = v > 1;
       const color = over ? `var(${STATE_VARS[stateIdx]})` : v > 0.8 ? "var(--s-delay)" : "var(--faint)";
-      const note = over ? `${tpDur(o.count)} over · ${range(o)}` : v > 0 ? `peak at ${timeLabel(argmax(arr))}` : "no load";
+      const note = over ? `${tpDur(o.count)} · ${range(o)}` : "";
       return `<button class="meter ${over ? "over" : ""}" data-tab="${tab}" title="Show on the chart">
-        <span class="m-label">${label}<small>${sub}</small></span>
+        <span class="m-label" title="${sub}">${label}</span>
         <span class="m-track"><span class="m-fill" style="width:${meterPos(v)}%;background:${color}"></span><span class="m-tick"></span></span>
-        <span class="m-val" style="${over ? `color:${color}` : ""}">${pct(v)}<small>${note}</small></span>
+        <span class="m-val" style="${over ? `color:${color}` : ""}">${pct(v)}${note ? `<small>${note}</small>` : ""}</span>
       </button>`;
     };
     $("summary").innerHTML = `
@@ -314,11 +307,11 @@
         <div class="v-rec">${rec}</div>
       </div>
       <div class="meters">
-        <div class="m-head"><span>Peak over the horizon</span><span class="m-scale"><span>0</span><span>100%</span><span>∞</span></span><span></span></div>
-        ${meter("Utilization", "smoothed usage, per 30 s", s.peakUtil, result.util, 1, "util")}
-        ${meter("Interactive delay", "future use · 10 min", s.peakDelay, result.delayPct, 2, "throttle")}
-        ${meter("Interactive rejection", "future use · 60 min", s.peakIntReject, result.intRejectPct, 3, "throttle")}
-        ${meter("Background rejection", "future use · 24 h", s.peakBgReject, result.bgRejectPct, 4, "throttle")}
+        <div class="m-head"><span></span><span class="m-scale"><span>0</span><span>100%</span><span>∞</span></span><span></span></div>
+        ${meter("Utilization", "Smoothed usage per 30 s", s.peakUtil, result.util, 1, "util")}
+        ${meter("Delay · 10 min", "Interactive delay: future use over the next 10 min", s.peakDelay, result.delayPct, 2, "throttle")}
+        ${meter("Rejection · 60 min", "Interactive rejection: future use over the next 60 min", s.peakIntReject, result.intRejectPct, 3, "throttle")}
+        ${meter("All rejected · 24 h", "Background rejection: future use over the next 24 h", s.peakBgReject, result.bgRejectPct, 4, "throttle")}
       </div>`;
 
     $("crumbName").textContent = state.name || "Custom scenario";
@@ -345,10 +338,13 @@
         datasets: [
           line("Background (smoothed)", scale(result.smoothedBack), cBack, { fill: "origin", backgroundColor: cBack + "55", stack: "u", stepped: true }),
           line("Interactive (smoothed)", scale(result.smoothedInter), cInter, { fill: "-1", backgroundColor: cInter + "55", stack: "u", stepped: true }),
-          line("Capacity", flat(asPct ? 100 : cap), cCap, { borderDash: [4, 4], borderWidth: 1, stack: "cap" }),
+          line("Capacity", flat(asPct ? 100 : cap), cCap, { borderDash: [4, 4], borderWidth: 1, stack: "cap", role: "static" }),
         ].concat(state.showRaw ? [
-          line("Background without smoothing", scale(rawBack), cBack, { borderWidth: 1.5, borderDash: [2, 2], stack: "raw", stepped: true }),
-        ] : []),
+          line("Background without smoothing", scale(rawBack), cBack, { borderWidth: 1.5, borderDash: [2, 2], stack: "raw", stepped: true, role: "static" }),
+        ] : []).concat([
+          line("Already committed · background", flat(null), cBack, { fill: "origin", backgroundColor: cBack + "26", borderWidth: 1, borderDash: [3, 3], stack: "fut", stepped: true, role: "futB" }),
+          line("Already committed · interactive", flat(null), cInter, { fill: "-1", backgroundColor: cInter + "26", borderWidth: 1, borderDash: [3, 3], stack: "fut", stepped: true, role: "futI" }),
+        ]),
         stacked: true,
       };
     }
@@ -357,11 +353,11 @@
       return {
         labels, yTitle: "% of future capacity", pctAxis: true,
         datasets: [
-          line("Interactive delay (10 min)", toPct(result.delayPct), sD),
-          line("Interactive rejection (60 min)", toPct(result.intRejectPct), sI),
-          line("Background rejection (24 h)", toPct(result.bgRejectPct), sB),
-          line("Throttling threshold", flat(100), cCap, { borderDash: [4, 4], borderWidth: 1 }),
-        ].concat(state.surge.on ? [line("Surge protection threshold", flat(+state.surge.reject), sB, { borderDash: [2, 3], borderWidth: 1 })] : []),
+          line("Interactive delay", toPct(result.delayPct), sD),
+          line("Interactive rejection", toPct(result.intRejectPct), sI),
+          line("Background rejection", toPct(result.bgRejectPct), sB),
+          line("Throttling threshold", flat(100), cCap, { borderDash: [4, 4], borderWidth: 1, role: "static" }),
+        ].concat(state.surge.on ? [line("Surge protection threshold", flat(+state.surge.reject), sB, { borderDash: [2, 3], borderWidth: 1, role: "static" })] : []),
       };
     }
     return {
@@ -370,7 +366,7 @@
         line("Cumulative carryforward", Array.from(result.carry), sO, { fill: "origin", backgroundColor: sO + "40" }),
         { type: "bar", label: "Added (overage)", data: Array.from(result.add), backgroundColor: sI, barPercentage: 1, categoryPercentage: 1 },
         { type: "bar", label: "Burndown", data: Array.from(result.burndown, (v) => -v), backgroundColor: cssVar("--s-ok"), barPercentage: 1, categoryPercentage: 1 },
-        line("10 min of capacity (delay starts)", flat(result.cap * 20), sD, { borderDash: [4, 4], borderWidth: 1 }),
+        line("10 min of capacity (delay starts)", flat(result.cap * 20), sD, { borderDash: [4, 4], borderWidth: 1, role: "static" }),
       ].concat(state.overage.on ? [{ type: "bar", label: "Paid as overage", data: Array.from(result.overageBilled), backgroundColor: cssVar("--accent-2"), barPercentage: 1, categoryPercentage: 1 }] : []),
     };
   }
@@ -388,12 +384,13 @@
         animation: false, responsive: true, maintainAspectRatio: false, normalized: true,
         interaction: { mode: "index", intersect: false },
         plugins: {
-          legend: { position: "top", align: "end", labels: { boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "circle", color: muted } },
+          legend: { position: "top", align: "end", labels: { boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "circle", color: muted,
+            filter: (item, data) => { const ds = data.datasets[item.datasetIndex]; return !(ds.role && ds.role.startsWith("fut") && play.t == null); } } },
           tooltip: {
             backgroundColor: cssVar("--panel-2"), borderColor: cssVar("--border-2"), borderWidth: 1,
             titleColor: text, bodyColor: text, padding: 10, cornerRadius: 8, boxPadding: 4,
             callbacks: {
-              label: (c) => ` ${c.dataset.label}: ${d.pctAxis ? nf0.format(c.raw) + "%" : compact(c.raw)}`,
+              label: (c) => (c.raw == null ? null : ` ${c.dataset.label}: ${d.pctAxis ? nf0.format(c.raw) + "%" : compact(c.raw)}`),
               afterBody: (items) => {
                 const i = items[0].dataIndex;
                 return result.state[i] ? ["", "Status: " + STATE_NAMES[result.state[i]]] : [];
@@ -414,10 +411,157 @@
     };
     // the capacity line must not be stacked on the usage
     if (d.stacked) cfg.options.scales.y.stacked = true;
+    cfg.plugins = [playheadPlugin];
+    for (const ds of cfg.data.datasets) ds._full = ds.data;
     if (chart) chart.destroy();
     chart = new Chart($("chart"), cfg);
+    chart.options.scales.y.max = chart.scales.y.max; // keep the scale still during playback
+    applyPlayback();
     renderRawNote();
     renderStrip();
+  }
+
+  // ── Playback: watch time go by ──────────────────────────
+  const play = { t: null, playing: false, raf: 0, last: 0, done: -1, futI: null, futB: null, shown: -1 };
+  const PLAY_SECONDS = 16;
+
+  const playheadPlugin = {
+    id: "playhead",
+    afterDatasetsDraw(c) {
+      if (play.t == null) return;
+      const x = c.scales.x.getPixelForValue(play.t), { top, bottom } = c.chartArea, ctx = c.ctx;
+      ctx.save();
+      ctx.fillStyle = cssVar("--panel") + "00";
+      ctx.strokeStyle = cssVar("--text");
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+      ctx.fillStyle = cssVar("--text");
+      ctx.beginPath(); ctx.arc(x, top, 3.5, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    },
+  };
+
+  // smoothed load already committed by the operations accepted up to t
+  function committedUpTo(t) {
+    const n = result.n, cap = result.cap;
+    if (!play.futI || t < play.done) { play.futI = new Float64Array(n); play.futB = new Float64Array(n); play.done = -1; }
+    for (let j = play.done + 1; j <= t; j++) {
+      const vb = result.acceptedBack[j], vi = result.acceptedInter[j];
+      if (vb) { const per = vb / E.W24; for (let k = j; k < Math.min(n, j + E.W24); k++) play.futB[k] += per; }
+      if (vi) { const w = E.interactiveWindow(vi, cap, state.smoothing), per = vi / w; for (let k = j; k < Math.min(n, j + w); k++) play.futI[k] += per; }
+    }
+    play.done = Math.max(play.done, t);
+  }
+
+  function applyPlayback() {
+    if (!chart) return;
+    const t = play.t, n = result.n, cap = result.cap;
+    if (t != null && state.tab === "util") committedUpTo(t);
+    for (const ds of chart.data.datasets) {
+      if (ds.role === "static") continue;
+      if (ds.role === "futB" || ds.role === "futI") {
+        const src = ds.role === "futB" ? play.futB : play.futI;
+        ds.data = t == null || !src ? ds._full : Array.from({ length: n }, (_, i) => (i >= t ? (src[i] / cap) * 100 : null));
+        continue;
+      }
+      ds.data = t == null ? ds._full : ds._full.map((v, i) => (i <= t ? v : null));
+    }
+    chart.update("none");
+    renderStrip();
+    renderReadout();
+    renderTimeline();
+  }
+
+  function renderReadout() {
+    const el = $("readout"), slider = $("scrub");
+    slider.max = String(result.n - 1);
+    slider.value = String(play.t == null ? result.n - 1 : play.t);
+    $("playBtn").innerHTML = play.playing ? ICON.pause : ICON.play;
+    $("playBtn").setAttribute("aria-label", play.playing ? "Pause" : "Play");
+    if (play.t == null) { el.innerHTML = `<span class="idle">Press play to watch the capacity hour by hour.</span>`; return; }
+    const i = play.t, st = result.state[i];
+    el.innerHTML = `<span><b>${timeLabel(i, true)}</b></span>` +
+      `<span><i class="dot" style="background:var(${STATE_VARS[st]})"></i>${STATE_NAMES[st]}</span>` +
+      `<span>Utilization <b>${pct(result.util[i])}</b></span>` +
+      `<span>Carryforward <b>${nf1.format(result.carry[i] / result.cap / 2)} min</b></span>` +
+      `<span>Delay <b>${pct(result.delayPct[i])}</b></span>` +
+      `<span>24 h <b>${pct(result.bgRejectPct[i])}</b></span>`;
+  }
+
+  // ── Timeline: operations and status changes, in order ───
+  let timeline = [];
+  const TL_TEXT = ["Back to healthy", "Overage protection starts", "Interactive delay starts", "Interactive rejection starts", "Background rejection starts"];
+  function buildTimeline() {
+    const items = [];
+    for (const ev of events) {
+      const rejected = ev.kind === "background" ? result.rejectedBack[ev.tp] > 0 : result.rejectedInter[ev.tp] > 0;
+      items.push({
+        tp: ev.tp, cls: rejected ? "rej" : ev.kind,
+        html: rejected ? `<b>${esc(ev.name)}</b> rejected`
+          : ev.kind === "background" ? `<b>${esc(ev.name)}</b> done · ${compact(ev.cus / 3600)} CU·h`
+          : `<b>${esc(ev.name)}</b> starts · ${nf1.format(ev.cu)} CU`,
+      });
+    }
+    let prev = 0;
+    for (let i = 0; i < result.n; i++) {
+      const st = result.state[i];
+      if (st !== prev) items.push({ tp: i, cls: "state", st, html: TL_TEXT[st] });
+      prev = st;
+    }
+    // status changes after the operations of the same timepoint
+    // newest first; at equal time the status change comes above the operation that caused it
+    timeline = items.sort((a, b) => b.tp - a.tp || (b.cls === "state") - (a.cls === "state"));
+    timeline.forEach((it, k) => (it.k = k));
+    $("tlList").innerHTML = timeline.map((it) => `<li class="tl ${it.cls}" data-tp="${it.tp}" data-k="${it.k}">
+        <time>${timeLabel(it.tp)}</time>
+        <i class="dot" style="background:var(${it.cls === "state" ? STATE_VARS[it.st] : it.cls === "rej" ? "--s-bgrej" : it.cls === "background" ? "--c-back" : "--c-inter"})"></i>
+        <span>${it.html}</span></li>`).join("") || `<li class="tl empty-tl">Nothing happens in this scenario.</li>`;
+    play.shown = -1;
+    renderTimeline();
+  }
+  function renderTimeline() {
+    const t = play.t, list = $("tlList");
+    let last = null;
+    for (const li of list.children) {
+      if (!li.dataset.tp) continue;
+      const tp = +li.dataset.tp, past = t == null || tp <= t;
+      li.hidden = !past;
+      li.classList.toggle("now", t != null && past);
+      if (past && !last) last = li; // first visible item = most recent
+    }
+    // newest item: highlight it and keep it in view
+    list.querySelectorAll(".tl.current").forEach((li) => li.classList.remove("current"));
+    if (t != null && last) {
+      last.classList.add("current");
+      const k = +last.dataset.k;
+      if (k !== play.shown) { last.classList.add("fresh"); setTimeout(() => last.classList.remove("fresh"), 600); play.shown = k; }
+      list.scrollTop = 0;
+    }
+  }
+
+  function step(now) {
+    if (!play.playing) return;
+    const dt = Math.min(100, now - (play.last || now));
+    play.last = now;
+    const n = result.n, prev = play.t;
+    const next = Math.min(n - 1, prev + Math.max(1, (dt / 1000) * (n / PLAY_SECONDS)));
+    play.t = Math.floor(next);
+    play.frac = next;
+    applyPlayback();
+    if (play.t >= n - 1) { stopPlay(true); return; }
+    play.raf = requestAnimationFrame(step);
+  }
+  function startPlay() {
+    if (play.t == null || play.t >= result.n - 1) { play.t = 0; play.done = -1; play.futI = null; }
+    play.playing = true; play.last = 0;
+    play.raf = requestAnimationFrame(step);
+    renderReadout();
+  }
+  function stopPlay(reset) {
+    play.playing = false;
+    cancelAnimationFrame(play.raf);
+    if (reset) { play.t = null; play.futI = null; play.done = -1; }
+    if (chart) applyPlayback();
   }
 
   function renderRawNote() {
@@ -450,6 +594,12 @@
       while (j < n && result.state[j] === st) j++;
       if (st) { ctx.fillStyle = colors[st]; ctx.fillRect(Math.floor(i * step), 0, Math.ceil((j - i) * step), c.height); }
       i = j;
+    }
+    if (play.t != null) {
+      ctx.fillStyle = cssVar("--hover");
+      ctx.fillRect(Math.ceil((play.t + 1) * step), 0, c.width, c.height);
+      ctx.fillStyle = cssVar("--text");
+      ctx.fillRect(Math.round((play.t + 0.5) * step) - dpr, 0, 2 * dpr, c.height);
     }
     // align strip with the chart area
     if (chart && chart.chartArea) {
@@ -514,21 +664,22 @@
     const row = (l, sub, v, vsub) => `<div class="price-row"><div class="lbl">${l}${sub ? `<small>${sub}</small>` : ""}</div><div class="val">${v}${vsub ? `<small>${vsub}</small>` : ""}</div></div>`;
 
     let html =
-      row(`Pay-as-you-go · F${s}`, `${money(rate, 4)} per CU-hour`, money(monthly) + " /mo", money(hourly, 2) + " per hour · 730 h") +
-      (r1 != null ? row("Reserved · 1 year", "", money(r1) + " /mo", `<span class="badge">−${Math.round(save1 * 100)}%</span> vs pay-as-you-go`) : row("Reserved · 1 year", "", "n/a", "not offered in this region")) +
+      row(`Pay-as-you-go · F${s}`, "", money(monthly) + " /mo") +
+      (r1 != null ? row("Reserved · 1 year", "", money(r1) + " /mo", `<span class="badge">−${Math.round(save1 * 100)}%</span>`) : row("Reserved · 1 year", "", "n/a")) +
       (r3 != null && Math.abs(r.r3y[cur] - 3 * r.r1y[cur]) >= 1 ? row("Reserved · 3 years", "", money(r3) + " /mo", `<span class="badge">−${Math.round((1 - r3 / monthly) * 100)}%</span>`) : "") +
-      (breakEven != null ? row("Reservation break-even", "if you pause the capacity outside working hours", nf1.format(breakEven) + " h/day", "of runtime") : "") +
-      (state.overage.on ? row("Capacity overage", `${nf1.format(overCUh)} CU·h at ${PRICES.overageMultiplier || 3}× the PAYG rate`, money(overCost, 2)) : "");
+      (breakEven != null ? row("Reservation pays off above", "", nf1.format(breakEven) + " h/day") : "") +
+      (state.overage.on ? row(`Capacity overage · ${nf1.format(overCUh)} CU·h`, "", money(overCost, 2)) : "");
 
     if (recommended && recommended !== s) {
       const rm = rate * recommended * 730;
       const rr = r.r1y[cur] != null ? (r.r1y[cur] * recommended) / 12 : null;
       html += `<div class="price-sep">Recommended F${recommended}</div>` +
-        row("Pay-as-you-go", "", money(rm) + " /mo", `${rm > monthly ? "+" : "−"}${money(Math.abs(rm - monthly))} vs F${s}`) +
+        row("Pay-as-you-go", "", money(rm) + " /mo") +
         (rr != null ? row("Reserved · 1 year", "", money(rr) + " /mo") : "");
     }
     $("pricing").innerHTML = html;
-    $("priceSource").textContent = `${r.name} · list prices of ${PRICES.retrievedAt}`;
+    $("priceSource").textContent = "";
+    $("pricing").title = `${r.name} · list prices of ${PRICES.retrievedAt}, excl. VAT`;
   }
 
   // ── Matrix ──────────────────────────────────────────────
@@ -609,9 +760,11 @@
   }
   function renderAll(opts) {
     opts = opts || {};
+    if (play.t != null) { play.playing = false; cancelAnimationFrame(play.raf); play.t = null; play.futI = null; play.done = -1; }
     run();
     renderCapInfo();
     renderSummary();
+    buildTimeline();
     renderChart();
     renderPricing();
     if (opts.ops) renderOps();
@@ -645,7 +798,10 @@
     });
     $("sku").addEventListener("change", (e) => { state.sku = +e.target.value; markCustom(); renderAll(); });
     $("startTime").addEventListener("change", (e) => { state.start = e.target.value || "00:00"; markCustom(); renderAll({ ops: true }); });
-    $("horizon").addEventListener("change", (e) => { state.n = +e.target.value; state.page = 0; markCustom(); renderAll({ ops: true }); });
+    $("horizon").addEventListener("click", (e) => {
+      const v = +e.target.dataset.v; if (!v || v === state.n) return;
+      state.n = v; state.page = 0; setSegmented("horizon", String(v)); markCustom(); renderAll({ ops: true });
+    });
     $("optAdaptive").addEventListener("change", (e) => { state.smoothing = e.target.checked ? "adaptive" : "min"; renderAll(); });
     $("optThrottle").addEventListener("change", (e) => { state.throttle = e.target.checked; renderAll(); });
     $("optSurge").addEventListener("change", (e) => { state.surge.on = e.target.checked; syncControls(); renderAll(); });
@@ -654,6 +810,24 @@
     $("optOverage").addEventListener("change", (e) => { state.overage.on = e.target.checked; syncControls(); renderAll(); });
     $("overageLimit").addEventListener("input", (e) => { state.overage.limit = Math.max(0, +e.target.value || 0); schedule(); });
     $("region").addEventListener("change", (e) => { state.region = e.target.value; renderPricing(); save(); });
+    $("tlList").addEventListener("click", (e) => {
+      const li = e.target.closest("[data-tp]"); if (!li) return;
+      if (play.playing) stopPlay(false);
+      play.t = +li.dataset.tp; play.shown = +li.dataset.k;
+      applyPlayback();
+    });
+    $("playBtn").addEventListener("click", () => (play.playing ? stopPlay(false) : startPlay()));
+    $("scrub").addEventListener("input", (e) => {
+      if (play.playing) stopPlay(false);
+      const v = +e.target.value;
+      play.t = v >= result.n - 1 ? null : v;
+      applyPlayback();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.code === "Space" && !/INPUT|SELECT|TEXTAREA|BUTTON/.test(document.activeElement.tagName)) {
+        e.preventDefault(); play.playing ? stopPlay(false) : startPlay();
+      }
+    });
     $("optRaw").addEventListener("change", (e) => { state.showRaw = e.target.checked; renderChart(); save(); });
     $("chartTabs").addEventListener("click", (e) => {
       const t = e.target.dataset.tab; if (!t) return;

@@ -17,7 +17,6 @@
       <img src="assets/Fabric_256.svg" alt="" class="brand-logo" />
       <div>
         <div class="brand-name">Capacity Simulator</div>
-        <div class="brand-sub">Microsoft Fabric · F SKUs</div>
       </div>
     </div>
 
@@ -31,24 +30,19 @@
         <div class="side-title">Capacity</div>
         <label class="row-field"><span>SKU</span><select id="sku" class="field field-sm"></select></label>
         <div class="cap-grid" id="capInfo"></div>
-        <div class="cap-note" id="capNote"></div>
       </div>
 
       <div class="side-section">
         <div class="side-title">Timeline</div>
         <label class="row-field"><span>Start</span><input type="time" id="startTime" class="field field-sm" /></label>
-        <label class="row-field"><span>Horizon</span>
-          <select id="horizon" class="field field-sm">
-            <option value="60">30 min</option>
-            <option value="120">1 h</option>
-            <option value="240">2 h</option>
-            <option value="480">4 h</option>
-            <option value="720">6 h</option>
-            <option value="1440">12 h</option>
-            <option value="2880">24 h</option>
-            <option value="5760">48 h</option>
-          </select>
-        </label>
+        <div class="row-field stack"><span>Horizon</span>
+          <div class="segmented small" id="horizon" role="radiogroup" aria-label="Horizon">
+            <button type="button" data-v="120">1 h</button>
+            <button type="button" data-v="720">6 h</button>
+            <button type="button" data-v="2880">24 h</button>
+            <button type="button" data-v="5760">48 h</button>
+          </div>
+        </div>
       </div>
 
       <div class="side-section">
@@ -74,8 +68,7 @@
           <input type="checkbox" id="optOverage" class="switch" />
         </label>
         <div class="sub-fields" id="overageFields">
-          <label class="row-field"><span>24 h limit</span><span class="with-unit"><input type="number" id="overageLimit" class="field field-xs" min="0" step="1" />CU·h</span></label>
-          <div class="hint">0 = no limit</div>
+          <label class="row-field"><span>24 h limit</span><span class="with-unit"><input type="number" id="overageLimit" class="field field-xs" min="0" step="1" placeholder="∞" title="0 = no limit" />CU·h</span></label>
         </div>
       </div>
       <div class="side-section">
@@ -114,12 +107,25 @@
           <label class="switch-row small" id="rawWrap" title="Overlay background jobs as they really run, before the 24 h smoothing"><span>Unsmoothed background</span><input type="checkbox" id="optRaw" class="switch" /></label>
           </div>
         </div>
-        <div class="chart-wrap"><canvas id="chart"></canvas></div>
-        <p class="raw-note" id="rawNote" hidden></p>
-        <div class="strip-wrap">
-          <canvas id="strip" height="8"></canvas>
-          <div class="legend" id="stateLegend"></div>
+        <div class="playbar">
+          <button class="icon-btn play" id="playBtn" aria-label="Play" title="Play (space)"></button>
+          <input type="range" id="scrub" min="0" value="0" step="1" aria-label="Time" />
+          <div class="readout" id="readout"></div>
         </div>
+        <div class="chart-row">
+          <div class="chart-col">
+            <div class="chart-wrap"><canvas id="chart"></canvas></div>
+            <div class="strip-wrap">
+              <canvas id="strip" height="8"></canvas>
+              <div class="legend" id="stateLegend"></div>
+            </div>
+          </div>
+          <aside class="timeline" aria-label="Timeline">
+            <div class="tl-head">Timeline</div>
+            <ol id="tlList" aria-live="polite"></ol>
+          </aside>
+        </div>
+        <p class="raw-note" id="rawNote" hidden></p>
       </section>
 
       <section class="card">
@@ -128,15 +134,14 @@
           <button class="btn primary" id="addOpBtn">+ New operation</button>
         </div>
         <div class="ops-head">
-          <span></span><span>Name</span><span>Type</span><span>Start</span><span>Duration</span><span>Avg CU</span><span>Every</span><span class="r">Total</span><span></span>
+          <span></span><span>Name</span><span title="Interactive: a stream of short queries spread over the duration. Background: one job of Avg CU × duration, reported when it completes.">Type</span><span>Start</span><span>Duration</span><span>Avg CU</span><span>Every</span><span class="r">Total</span><span></span>
         </div>
         <div id="opsList" class="ops-list"></div>
-        <p class="hint pad">Interactive = a stream of short queries spread over the duration. Background = one job of <i>Avg CU × duration</i>, reported when it completes. The resulting CU·s per timepoint are shown, and can be overridden, in the table below.</p>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <div class="card-title"><button class="title-btn" id="tableToggle" aria-controls="tableBody" aria-expanded="false">Timepoints</button><span class="muted small">30 s each · values in CU·s</span></div>
+          <div class="card-title"><button class="title-btn" id="tableToggle" aria-controls="tableBody" aria-expanded="false">Timepoints</button></div>
           <div class="pager" id="tableTools">
             <label class="switch-row small"><span>All metrics</span><input type="checkbox" id="allRows" class="switch" /></label>
             <button class="btn ghost small" id="csvBtn" title="Download every timepoint as CSV">CSV</button>
@@ -152,12 +157,12 @@
       </section>
 
       <section class="card">
-        <div class="card-head"><div class="card-title">Cost</div><span class="muted small" id="priceSource"></span></div>
+        <div class="card-head"><div class="card-title">Cost</div><span id="priceSource" hidden></span></div>
         <div id="pricing" class="pricing"></div>
       </section>
 
       <footer class="foot">
-        <span>Educational model of the Fabric smoothing &amp; throttling policy — not an official Microsoft tool. Prices: public list prices, excl. VAT and EA/CSP discounts.</span>
+        <span>Not an official Microsoft tool · list prices excl. VAT</span>
         <span>Fait avec ♥ par Les Gentils Développeurs Data Platform</span>
       </footer>
     </div>
