@@ -60,17 +60,3 @@ npm test                # engine unit tests (node:test)
 ```
 
 Opening `index.html` directly from disk also works: every dependency (Chart.js 4.6.3, Inter font) is vendored in `assets/`.
-
-
-## Project layout
-
-```
-index.html               page shell
-assets/engine.js         simulation engine (pure functions, also used by the tests)
-assets/app.js            UI: controls, chart, operations, pricing, table
-assets/prices.js         generated price list
-assets/style.css         Linear-inspired light theme
-assets/vendor/, fonts/   Chart.js and Inter, vendored
-scripts/update-prices.mjs
-tests/engine.test.mjs
-```
