@@ -3,95 +3,171 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Fabric Capacity Metrics Simulator</title>
-  <link rel="stylesheet" href="assets/style.css">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <title>Fabric Capacity Simulator</title>
+  <meta name="claude:search" content="Interactive simulator of Microsoft Fabric capacity usage. Describe operations, pick an F SKU and see smoothing, carryforward, throttling stages, the recommended SKU and the monthly cost by Azure region. Light, Linear-style dashboard with a chart, an operations list and a timepoint table." />
+  <meta name="description" content="Simulate Microsoft Fabric capacity smoothing, carryforward, throttling and cost for any F SKU." />
+  <link rel="icon" href="assets/Fabric_256.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="assets/style.css" />
 </head>
 <body>
-  <header>
-    <div class="container header-flex">
-      <div class="header-title-block">
-        <img src="assets/Fabric_256.svg" alt="Fabric logo" class="fabric-logo" />
-        <h2 class="main-title">Fabric Capacity Metrics Simulator</h2>
+<div class="app">
+  <!-- ───────────── Sidebar ───────────── -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <img src="assets/Fabric_256.svg" alt="" class="brand-logo" />
+      <div>
+        <div class="brand-name">Capacity Simulator</div>
+        <div class="brand-sub">Microsoft Fabric · F SKUs</div>
       </div>
     </div>
-  </header>
 
-  <section class="description-section">
-    <div class="container">
-      <p>
-        This tool simulates and visualizes Microsoft Fabric capacity usage over time. Adjust parameters to see how interactive and background workloads consume capacity, and how different SKUs affect available compute units (CUs) and policy thresholds.
-      </p>
-    </div>
-  </section>
+    <nav class="side-scroll">
+      <div class="side-section">
+        <div class="side-title">Scenario</div>
+        <select id="preset" class="field"></select>
+      </div>
 
-  <section id="parameters-section">
-    <div class="container">
-      <div class="parameters-grid-horizontal">
-        <div class="parameters-col-horizontal">
-          <div class="parameters-title-row">
-            <h4>Display</h4>
-            <div class="display-inline-controls">
-              <div class="control-block">
-                <label>Start time</label>
-                <input type="time" id="startTime" value="10:00" />
-              </div>
-              <div class="control-block">
-                <label>Intervals (30s)</label>
-                <input type="number" id="nPoints" min="10" max="2880" step="10" value="60" />
-              </div>
-              <div class="control-block">
-                <label>Graph display mode</label>
-                <select id="mode">
-                  <option value="val">Values</option>
-                  <option value="pct">%</option>
-                </select>
-              </div>
-            </div>
-          </div>
+      <div class="side-section">
+        <div class="side-title">Capacity</div>
+        <label class="row-field"><span>SKU</span><select id="sku" class="field field-sm"></select></label>
+        <div class="cap-grid" id="capInfo"></div>
+        <div class="cap-note" id="capNote"></div>
+      </div>
+
+      <div class="side-section">
+        <div class="side-title">Timeline</div>
+        <label class="row-field"><span>Start</span><input type="time" id="startTime" class="field field-sm" /></label>
+        <label class="row-field"><span>Horizon</span>
+          <select id="horizon" class="field field-sm">
+            <option value="60">30 min</option>
+            <option value="120">1 h</option>
+            <option value="240">2 h</option>
+            <option value="480">4 h</option>
+            <option value="720">6 h</option>
+            <option value="1440">12 h</option>
+            <option value="2880">24 h</option>
+            <option value="5760">48 h</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="side-section">
+        <div class="side-title">Platform behaviour</div>
+        <label class="switch-row" title="Fabric smooths interactive operations over 5 minutes minimum, and up to 64 minutes for heavy ones. Off: always 5 min (conservative). On: the window grows with the operation's size (approximation, the exact rule isn't published).">
+          <span>Interactive smoothing up to 64 min</span>
+          <input type="checkbox" id="optAdaptive" class="switch" />
+        </label>
+        <label class="switch-row" title="New operations submitted while the capacity is throttled are rejected">
+          <span>Reject while throttled</span>
+          <input type="checkbox" id="optThrottle" class="switch" />
+        </label>
+        <label class="switch-row" title="Capacity-level surge protection: reject background jobs early">
+          <span>Surge protection</span>
+          <input type="checkbox" id="optSurge" class="switch" />
+        </label>
+        <div class="sub-fields" id="surgeFields">
+          <label class="row-field"><span>Reject at</span><span class="with-unit"><input type="number" id="surgeReject" class="field field-xs" min="1" max="100" />%</span></label>
+          <label class="row-field"><span>Recover below</span><span class="with-unit"><input type="number" id="surgeRecover" class="field field-xs" min="1" max="100" />%</span></label>
         </div>
-        <div class="parameters-col-horizontal">
-          <div class="parameters-title-row">
-            <h4>Capacity</h4>
-            <div class="display-inline-controls">
-              <div class="control-block">
-                <label>SKU (Fx)</label>
-                <select id="sku">
-                  <option value="2">F2</option>
-                  <option value="4">F4</option>
-                  <option value="8">F8</option>
-                  <option value="16">F16</option>
-                  <option value="32">F32</option>
-                  <option value="64">F64</option>
-                  <option value="128">F128</option>
-                  <option value="256">F256</option>
-                  <option value="512">F512</option>
-                  <option value="1024">F1024</option>
-                  <option value="2048">F2048</option>
-                </select>
-              </div>
-              <div class="cap-info-block">
-                <label class="cap-info-label" for="capInfo">Provided CUs per time period</label>
-                <div id="capInfo" class="cap-info-card"></div>
-              </div>
-            </div>
-          </div>
+        <label class="switch-row" title="Pay the carryforward at 3× the pay-as-you-go rate instead of being throttled">
+          <span>Capacity overage billing</span>
+          <input type="checkbox" id="optOverage" class="switch" />
+        </label>
+        <div class="sub-fields" id="overageFields">
+          <label class="row-field"><span>24 h limit</span><span class="with-unit"><input type="number" id="overageLimit" class="field field-xs" min="0" step="1" />CU·h</span></label>
+          <div class="hint">0 = no limit</div>
         </div>
       </div>
-    </div>
-  </section>
+      <div class="side-section">
+        <div class="side-title">Pricing (EUR)</div>
+        <label class="row-field"><span>Region</span><select id="region" class="field field-sm"></select></label>
+      </div>
+    </nav>
 
-  <main class="container" style="flex:1 0 auto;">
-    <div id="table-container">
-      <table id="matrix"></table>
+    <div class="side-foot">
+      <a href="https://learn.microsoft.com/fabric/enterprise/throttling" target="_blank" rel="noopener">Throttling docs ↗</a>
+      <a href="https://github.com/mtthr/ms-fabric-capacity-simulator" target="_blank" rel="noopener">GitHub ↗</a>
     </div>
-    <div id="chart-container">
-      <canvas id="chart"></canvas>
+  </aside>
+
+  <!-- ───────────── Main ───────────── -->
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn only-mobile" id="menuBtn" aria-label="Menu">☰</button>
+      <div class="crumbs"><span class="muted">Simulator</span><span class="sep">/</span><span id="crumbName">Scenario</span></div>
+      <div class="top-actions">
+        <button class="btn ghost" id="shareBtn" title="Copy a link to this scenario">Share</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <section class="summary" id="summary"></section>
+
+      <section class="card">
+        <div class="card-head">
+          <div class="tabs" id="chartTabs">
+            <button data-tab="util" class="active">Utilization</button>
+            <button data-tab="throttle">Throttling</button>
+            <button data-tab="carry">Carryforward</button>
+          </div>
+          <div class="head-tools">
+          <label class="switch-row small" id="rawWrap" title="Overlay background jobs as they really run, before the 24 h smoothing"><span>Unsmoothed background</span><input type="checkbox" id="optRaw" class="switch" /></label>
+          </div>
+        </div>
+        <div class="chart-wrap"><canvas id="chart"></canvas></div>
+        <p class="raw-note" id="rawNote" hidden></p>
+        <div class="strip-wrap">
+          <canvas id="strip" height="8"></canvas>
+          <div class="legend" id="stateLegend"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title">Operations <span class="count" id="opsCount"></span></div>
+          <button class="btn primary" id="addOpBtn">+ New operation</button>
+        </div>
+        <div class="ops-head">
+          <span></span><span>Name</span><span>Type</span><span>Start</span><span>Duration</span><span>Avg CU</span><span>Every</span><span class="r">Total</span><span></span>
+        </div>
+        <div id="opsList" class="ops-list"></div>
+        <p class="hint pad">Interactive = a stream of short queries spread over the duration. Background = one job of <i>Avg CU × duration</i>, reported when it completes. The resulting CU·s per timepoint are shown, and can be overridden, in the table below.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title"><button class="title-btn" id="tableToggle" aria-controls="tableBody" aria-expanded="false">Timepoints</button><span class="muted small">30 s each · values in CU·s</span></div>
+          <div class="pager" id="tableTools">
+            <label class="switch-row small"><span>All metrics</span><input type="checkbox" id="allRows" class="switch" /></label>
+            <button class="btn ghost small" id="csvBtn" title="Download every timepoint as CSV">CSV</button>
+            <button class="btn ghost small" id="resetOv" hidden></button>
+            <button class="icon-btn" id="pgFirst" aria-label="First page">«</button>
+            <button class="icon-btn" id="pgPrev" aria-label="Previous page">‹</button>
+            <span id="pgLabel" class="muted small"></span>
+            <button class="icon-btn" id="pgNext" aria-label="Next page">›</button>
+            <button class="icon-btn" id="pgLast" aria-label="Last page">»</button>
+          </div>
+        </div>
+        <div id="tableBody" hidden><div class="table-wrap"><table id="matrix"></table></div></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><div class="card-title">Cost</div><span class="muted small" id="priceSource"></span></div>
+        <div id="pricing" class="pricing"></div>
+      </section>
+
+      <footer class="foot">
+        <span>Educational model of the Fabric smoothing &amp; throttling policy — not an official Microsoft tool. Prices: public list prices, excl. VAT and EA/CSP discounts.</span>
+        <span>Fait avec ♥ par Les Gentils Développeurs Data Platform</span>
+      </footer>
     </div>
   </main>
+</div>
+<div class="toast" id="toast" role="status"></div>
 
-  <footer>Vibecodé avec GPT-4.1 par Les Gentils Développeurs Data Platform</footer>
-
-  <script src="assets/app.js"></script>
+<script src="assets/vendor/chart-4.6.3.umd.min.js"></script>
+<script src="assets/prices.js"></script>
+<script src="assets/engine.js"></script>
+<script src="assets/app.js"></script>
 </body>
 </html>

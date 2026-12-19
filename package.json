@@ -1,0 +1,11 @@
+{
+  "name": "ms-fabric-capacity-simulator",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Static web simulator of Microsoft Fabric capacity smoothing, throttling and cost.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "update-prices": "node scripts/update-prices.mjs",
+    "serve": "python3 -m http.server 8080"
+  }
+}

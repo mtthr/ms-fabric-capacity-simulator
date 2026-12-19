@@ -1,422 +1,753 @@
-(function(){
-  // DOM Elements
-  const skuInput = document.getElementById('sku');
-  const startTimeInput = document.getElementById('startTime');
-  const nPointsInput = document.getElementById('nPoints');
-  const capInfoElement = document.getElementById('capInfo');
-  const tableElement = document.getElementById('matrix');
-  const modeInput = document.getElementById('mode');
-  let chartInstance;
+(function () {
+  "use strict";
+  const E = window.FabricEngine;
+  const PRICES = window.FABRIC_PRICES;
+  const $ = (id) => document.getElementById(id);
+  const PAGE = 60; // timepoints per table page (30 min)
+  const STORE_KEY = "fcs-state-v2";
 
-  // Application State
-  const state = {
-    skuCapacityPerSecond: 2,
-    startTime: "10:00",
-    nPoints: 60,
-    interactiveCUs: [],
-    backgroundCUs: [],
-    interactiveCUsStr: [],
-    backgroundCUsStr: []
+  // ── Presets ─────────────────────────────────────────────
+  const PRESETS = {
+    morning: {
+      name: "Morning refresh storm", sku: 8, start: "06:00", n: 720,
+      ops: [
+        { name: "Sales model refresh", kind: "background", start: "06:00", durationMin: 12, cu: 24 },
+        { name: "Finance model refresh", kind: "background", start: "06:15", durationMin: 20, cu: 16 },
+        { name: "Spark notebook · bronze → silver", kind: "background", start: "06:30", durationMin: 45, cu: 32 },
+        { name: "Pipeline copy (hourly)", kind: "background", start: "06:00", durationMin: 5, cu: 8, repeatMin: 60 },
+        { name: "Report users", kind: "interactive", start: "08:00", durationMin: 240, cu: 3 },
+        { name: "Exec dashboard peak", kind: "interactive", start: "09:00", durationMin: 20, cu: 12 },
+      ],
+    },
+    spike: {
+      name: "Interactive spike", sku: 16, start: "10:00", n: 120,
+      ops: [
+        { name: "Report browsing", kind: "interactive", start: "10:00", durationMin: 60, cu: 6 },
+        { name: "Month-end dashboards burst", kind: "interactive", start: "10:10", durationMin: 15, cu: 40 },
+      ],
+    },
+    nightly: {
+      name: "Nightly batch on F64", sku: 64, start: "00:00", n: 2880,
+      ops: [
+        { name: "Spark ETL", kind: "background", start: "01:00", durationMin: 180, cu: 200 },
+        { name: "Warehouse load", kind: "background", start: "04:00", durationMin: 60, cu: 120 },
+        { name: "Semantic model refreshes", kind: "background", start: "05:00", durationMin: 30, cu: 64 },
+        { name: "Report users", kind: "interactive", start: "08:00", durationMin: 600, cu: 25 },
+        { name: "Ad-hoc SQL analysis", kind: "interactive", start: "13:00", durationMin: 60, cu: 40 },
+      ],
+    },
+    overuse: {
+      name: "Daily overuse → background rejection", sku: 32, start: "00:00", n: 2880,
+      ops: [
+        { name: "Spark ML training", kind: "background", start: "02:00", durationMin: 480, cu: 120 },
+        { name: "Dataflow refresh (hourly)", kind: "background", start: "00:00", durationMin: 15, cu: 16, repeatMin: 60 },
+        { name: "Report users", kind: "interactive", start: "08:00", durationMin: 540, cu: 4 },
+      ],
+    },
+    blank: { name: "Blank (type values in the table)", sku: 2, start: "10:00", n: 60, ops: [] },
   };
 
-  // Initialize input arrays in state
-  function initInputs() {
-    state.interactiveCUs = Array(state.nPoints).fill(0);
-    state.backgroundCUs = Array(state.nPoints).fill(0);
-    state.interactiveCUsStr = Array(state.nPoints).fill("");
-    state.backgroundCUsStr = Array(state.nPoints).fill("");
-  }
+  const DEFAULTS = {
+    v: 2, preset: "morning", unit: "pct", tab: "util",
+    smoothing: "min", throttle: true,
+    surge: { on: false, reject: 80, recover: 60 },
+    overage: { on: false, limit: 0 },
+    region: "francecentral", cur: "EUR", showRaw: false, tableOpen: false, allRows: false,
+    manual: { i: {}, b: {} }, page: 0,
+  };
 
-  // Generate time labels for the table/chart
-  function getTimeLabels() {
-    const [hh, mm] = state.startTime.split(":").map(Number);
-    const labels = [];
-    let t = new Date(2000, 0, 1, hh || 0, mm || 0, 0, 0);
-    for (let i = 0; i < state.nPoints; i++) {
-      labels.push(t.toTimeString().slice(0, 8));
-      t = new Date(t.getTime() + 30000);
-    }
-    return labels;
-  }
+  let uid = 1;
+  const newId = () => "op" + (uid++);
 
-  // Compute all derived metrics for the simulation
-  function computeMetrics() {
-    const perSecond = state.skuCapacityPerSecond;
-    const per30Seconds = perSecond * 30;
-    const per10Minutes = perSecond * 10 * 60;
-    const perHour = perSecond * 3600;
-    const interactiveCUs = [...state.interactiveCUs];
-    const backgroundCUs = [...state.backgroundCUs];
-
-    // Smooth background CUs over a 24h window (2880 points)
-    const backgroundCUsSmoothed = Array(state.nPoints).fill(0);
-    let sum = 0;
-    for (let i = 0; i < state.nPoints; i++) {
-      sum += backgroundCUs[i];
-      if (i >= 2880) sum -= backgroundCUs[i - 2880];
-      backgroundCUsSmoothed[i] = sum / Math.min(i + 1, 2880);
-    }
-
-    // Calculate totals and policy metrics
-    const totalCUs = interactiveCUs.map((v, i) => v + backgroundCUsSmoothed[i]);
-    const totalCUsWithCarry = Array(state.nPoints).fill(0);
-    const carryForward = Array(state.nPoints).fill(0);
-    const overage = Array(state.nPoints).fill(0);
-    const burndown = Array(state.nPoints).fill(0);
-    const providedCUs = Array(state.nPoints).fill(per30Seconds);
-
-    for (let i = 0; i < state.nPoints; i++) {
-      totalCUsWithCarry[i] = totalCUs[i] + (i > 0 ? carryForward[i - 1] : 0);
-      if (totalCUs[i] > providedCUs[i]) overage[i] = totalCUs[i] - providedCUs[i];
-      carryForward[i] = totalCUsWithCarry[i] > providedCUs[i] ? totalCUsWithCarry[i] - providedCUs[i] : 0;
-      if (i > 0 && carryForward[i - 1] > 0) {
-        const headroom = Math.max(providedCUs[i] - totalCUs[i], 0);
-        burndown[i] = -Math.max(0, Math.min(carryForward[i - 1], headroom));
-      }
-    }
-
-    const percentUsage = totalCUs.map((v, i) => providedCUs[i] ? v / providedCUs[i] : 0);
-    const percentUsageInclCarry = totalCUsWithCarry.map((v, i) => providedCUs[i] ? v / providedCUs[i] : 0);
-
-    // Policy text for each timepoint
-    const policyText = totalCUsWithCarry.map((v, i) => {
-      if (!isFinite(v)) return "";
-      if (v > 24 * 6 * per10Minutes) return "Back. Rejection";
-      if (v > 6 * per10Minutes) return "Int. Rejection";
-      if (carryForward[i] > per10Minutes) return "Delay";
-      if (v > providedCUs[i]) return "Overage";
-      return "";
+  function fromPreset(key, base) {
+    const p = PRESETS[key] || PRESETS.morning;
+    return Object.assign({}, DEFAULTS, base || {}, {
+      preset: key, name: p.name, sku: p.sku, start: p.start, n: p.n, page: 0,
+      ops: p.ops.map((o) => Object.assign({ id: newId(), enabled: true, repeatMin: 0 }, o)),
+      manual: { i: {}, b: {} },
     });
+  }
 
+  // ── State persistence ───────────────────────────────────
+  function encode(s) {
+    const json = JSON.stringify(Object.assign({}, s, { page: 0 }));
+    const bytes = new TextEncoder().encode(json);
+    let bin = ""; bytes.forEach((b) => (bin += String.fromCharCode(b)));
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function decode(str) {
+    const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
+  function sanitize(s) {
+    const out = Object.assign({}, DEFAULTS, s);
+    out.surge = Object.assign({}, DEFAULTS.surge, s.surge);
+    out.overage = Object.assign({}, DEFAULTS.overage, s.overage);
+    out.manual = { i: (s.manual && s.manual.i) || {}, b: (s.manual && s.manual.b) || {} };
+    out.ops = (s.ops || []).map((o) => Object.assign({ id: newId(), enabled: true, repeatMin: 0 }, o, { id: newId() }));
+    if (!E.SKUS.includes(+out.sku)) out.sku = 2;
+    out.n = Math.max(10, Math.min(5760, +out.n || 60));
+    out.cur = "EUR";
+    return out;
+  }
+  function loadState() {
+    try {
+      const h = location.hash.match(/s=([\w-]+)/);
+      if (h) {
+        const s = sanitize(decode(h[1]));
+        history.replaceState(null, "", location.pathname + location.search); // later edits are local
+        return s;
+      }
+    } catch (e) { console.warn("Invalid shared state", e); }
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (raw) return sanitize(JSON.parse(raw));
+    } catch (e) { /* storage unavailable */ }
+    return fromPreset("morning");
+  }
+  let saveTimer;
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+    }, 300);
+  }
+
+  let state = loadState();
+
+  // ── Formatting ──────────────────────────────────────────
+  const nf0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+  const nf1 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
+  function compact(v) {
+    const a = Math.abs(v);
+    if (a >= 1e9) return nf1.format(v / 1e9) + "B";
+    if (a >= 1e6) return nf1.format(v / 1e6) + "M";
+    if (a >= 1e4) return nf1.format(v / 1e3) + "k";
+    if (a >= 100) return nf0.format(v);
+    if (a >= 1) return nf1.format(v);
+    if (a === 0) return "0";
+    return v.toFixed(2);
+  }
+  const pct = (v) => (v >= 10 ? nf0.format(v * 100) : nf0.format(Math.round(v * 100))) + "%";
+  function money(v, digits) {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency", currency: state.cur,
+      maximumFractionDigits: digits == null ? (Math.abs(v) < 100 ? 2 : 0) : digits,
+      minimumFractionDigits: 0,
+    }).format(v);
+  }
+  function duration(min) {
+    if (min < 1) return Math.round(min * 60) + " s";
+    if (min < 90) return Math.round(min) + " min";
+    if (min < 48 * 60) return nf1.format(min / 60) + " h";
+    return nf1.format(min / 1440) + " days";
+  }
+  function timeLabel(i, withSec) {
+    const t = (E.hhmmToMin(state.start) * 60 + i * 30) % 86400;
+    const h = String(Math.floor(t / 3600)).padStart(2, "0");
+    const m = String(Math.floor((t % 3600) / 60)).padStart(2, "0");
+    const s = String(t % 60).padStart(2, "0");
+    const day = Math.floor((E.hhmmToMin(state.start) * 60 + i * 30) / 86400);
+    return (day ? "D+" + day + " " : "") + h + ":" + m + (withSec ? ":" + s : "");
+  }
+  const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const STATE_VARS = ["--s-ok", "--s-over", "--s-delay", "--s-intrej", "--s-bgrej"];
+  const STATE_SHORT = ["", "Overage", "Delay", "Int. reject", "All reject"];
+  const STATE_NAMES = ["Healthy", "Overage protection", "Interactive delay", "Interactive rejection", "Background rejection"];
+  const svg = (d, w) => `<svg width="${w || 14}" height="${w || 14}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+  const ICON = {
+    x: svg('<path d="M4 4l8 8M12 4l-8 8"/>', 12),
+    first: svg('<path d="M11 4L7 8l4 4M5 4v8"/>'), prev: svg('<path d="M10 4L6 8l4 4"/>'),
+    next: svg('<path d="M6 4l4 4-4 4"/>'), last: svg('<path d="M5 4l4 4-4 4M11 4v8"/>'),
+    menu: svg('<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>'),
+    link: svg('<path d="M6.5 9.5l3-3M7 4.5l1-1a2.8 2.8 0 014 4l-1 1M9 11.5l-1 1a2.8 2.8 0 01-4-4l1-1"/>', 13),
+    down: svg('<path d="M8 2.5v8M4.5 7L8 10.5 11.5 7M3 13.5h10"/>', 13),
+  };
+  function paintIcons() {
+    $("pgFirst").innerHTML = ICON.first; $("pgPrev").innerHTML = ICON.prev;
+    $("pgNext").innerHTML = ICON.next; $("pgLast").innerHTML = ICON.last;
+    $("menuBtn").innerHTML = ICON.menu;
+    $("shareBtn").innerHTML = ICON.link + "<span>Share</span>";
+    $("csvBtn").innerHTML = ICON.down + "<span>CSV</span>";
+  }
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  // ── Simulation ──────────────────────────────────────────
+  let result = null, recommended = null, rawBack = null;
+
+  function inputs() {
+    const { inter, back, backRuntime } = E.opsToInputs(state.ops, state.start, state.n);
+    // a value typed in the table replaces the scenario value of that timepoint
+    for (const [k, v] of Object.entries(state.manual.i)) if (+k < state.n) inter[+k] = Math.max(0, +v || 0);
+    for (const [k, v] of Object.entries(state.manual.b)) if (+k < state.n) {
+      backRuntime[+k] = Math.max(0, backRuntime[+k] + (+v || 0) - back[+k]);
+      back[+k] = Math.max(0, +v || 0);
+    }
+    return { inter, back, backRuntime };
+  }
+  function options() {
     return {
-      perSecond,
-      per30Seconds,
-      per10Minutes,
-      perHour,
-      timeLabels: getTimeLabels(),
-      interactiveCUs,
-      backgroundCUs,
-      backgroundCUsSmoothed,
-      totalCUs,
-      totalCUsWithCarry,
-      providedCUs,
-      percentUsage,
-      percentUsageInclCarry,
-      overage,
-      carryForward,
-      burndown,
-      policyText
+      interSmoothing: state.smoothing,
+      applyThrottling: state.throttle,
+      surge: { enabled: state.surge.on, reject: +state.surge.reject, recover: +state.surge.recover },
+      overage: { enabled: state.overage.on, limitCUh: +state.overage.limit || 0 },
+    };
+  }
+  function run() {
+    const { inter, back, backRuntime } = inputs();
+    rawBack = backRuntime;
+    const p = { sku: state.sku, n: state.n, inter, back, options: options() };
+    result = E.simulate(p);
+    recommended = E.recommendSku(p);
+  }
+
+  // ── Sidebar controls ────────────────────────────────────
+  function fillStatic() {
+    $("preset").innerHTML = Object.entries(PRESETS)
+      .map(([k, p]) => `<option value="${k}">${esc(p.name)}</option>`).join("") +
+      `<option value="custom" disabled>Custom</option>`;
+    $("sku").innerHTML = E.SKUS.map((s) => `<option value="${s}">F${s}</option>`).join("");
+    $("region").innerHTML = PRICES.regions.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join("");
+    $("stateLegend").innerHTML = `<span class="muted">Status</span>` + STATE_NAMES.map((n, i) => `<span><i class="dot" style="background:var(${STATE_VARS[i]})"></i>${n}</span>`).join("");
+  }
+
+  function syncControls() {
+    $("preset").value = PRESETS[state.preset] ? state.preset : "custom";
+    $("sku").value = String(state.sku);
+    $("startTime").value = state.start;
+    const hz = $("horizon");
+    if (![...hz.options].some((o) => +o.value === state.n)) {
+      hz.insertAdjacentHTML("beforeend", `<option value="${state.n}">${duration(state.n / 2)}</option>`);
+    }
+    hz.value = String(state.n);
+    $("optAdaptive").checked = state.smoothing === "adaptive";
+    $("optThrottle").checked = state.throttle;
+    $("optSurge").checked = state.surge.on;
+    $("surgeReject").value = state.surge.reject;
+    $("surgeRecover").value = state.surge.recover;
+    $("surgeFields").classList.toggle("on", state.surge.on);
+    $("optOverage").checked = state.overage.on;
+    $("overageLimit").value = state.overage.limit;
+    $("overageFields").classList.toggle("on", state.overage.on);
+    $("region").value = state.region;
+    document.querySelectorAll("#chartTabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === state.tab));
+    $("rawWrap").style.visibility = state.tab === "util" ? "visible" : "hidden";
+    $("optRaw").checked = !!state.showRaw;
+  }
+  function setSegmented(id, v) {
+    $(id).querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
+  }
+
+  function renderCapInfo() {
+    const s = state.sku;
+    $("capInfo").innerHTML = [
+      [s, "CU / s"], [s * 30, "CU·s / 30 s"],
+      [s * 600, "CU·s / 10 min"], [s * 24, "CU·h / day"],
+    ].map(([v, l]) => `<div><b>${compact(v)}</b><span>${l}</span></div>`).join("");
+    $("capNote").innerHTML = (s >= 64 ? "Free Power BI viewers (no Pro licence needed to view content)." : "Viewers need a Power BI Pro / PPU licence.");
+  }
+
+  // ── Summary: verdict + threshold meters ────────────────
+  function above(arr, thr) {
+    let count = 0, first = -1, last = -1;
+    for (let i = 0; i < arr.length; i++) if (arr[i] > thr) { count++; if (first < 0) first = i; last = i; }
+    return { count, first, last };
+  }
+  function argmax(arr) { let m = -Infinity, k = 0; for (let i = 0; i < arr.length; i++) if (arr[i] > m) { m = arr[i]; k = i; } return k; }
+  // 100 % sits in the middle of the track; 200 % at 3/4, 400 % at 7/8…
+  const meterPos = (v) => (v <= 1 ? v * 50 : 50 + 50 * (1 - 1 / v));
+  function paygMonthly(sku) {
+    const r = PRICES.regions.find((x) => x.id === state.region) || PRICES.regions[0];
+    return r.payg[state.cur] * sku * 730;
+  }
+
+  function renderSummary() {
+    const s = result.summary, sku = state.sku, w = s.worstState;
+    const tpDur = (c) => duration(c / 2);
+    const range = (o) => (o.count ? `${timeLabel(o.first)}–${timeLabel(o.last)}` : "");
+
+    // verdict
+    const throttled = above(result.state.map((x) => (x >= 2 ? 1 : 0)), 0.5);
+    const carryMin = s.maxCarry / (sku * 60);
+    const headline = [
+      `F${sku} absorbs this workload.`,
+      `F${sku} absorbs the peaks by borrowing future capacity.`,
+      `F${sku} is undersized: interactive requests are delayed.`,
+      `F${sku} is undersized: interactive requests are rejected.`,
+      `F${sku} is overloaded: every new request is rejected.`,
+    ][w];
+    let detail;
+    if (w === 0) detail = `Peak at ${pct(s.peakUtil)} of capacity, never above 100 %.`;
+    else if (w === 1) detail = `Bursts borrow up to ${nf1.format(carryMin)} min of future capacity and are paid back within the overage protection (10 min). No throttling.`;
+    else detail = `Throttled for ${tpDur(throttled.count)}, ${range(throttled)}.` +
+      (s.rejectedOps ? ` ${compact(s.rejected / 3600)} CU·h of work rejected (${s.rejected / (s.demand || 1) < 0.01 ? "< 1%" : pct(s.rejected / (s.demand || 1))} of the demand).` : "") +
+      (s.recoveryMinutes > 0.5 ? ` Still needs ≥ ${duration(s.recoveryMinutes)} to recover at the end of the horizon.` : "");
+    if (state.overage.on && s.overageBilledCUs > 0) detail += ` Capacity overage paid ${nf1.format(s.overageBilledCUs / 3600)} CU·h.`;
+
+    let rec;
+    if (recommended == null) rec = `<span class="muted">Even F8192 cannot absorb this demand without throttling.</span>`;
+    else if (recommended === sku) rec = `<span class="ok-text">F${sku} is the smallest SKU that never throttles.</span>`;
+    else {
+      const diff = paygMonthly(recommended) - paygMonthly(sku);
+      rec = `<span>${recommended > sku ? "Smallest SKU without throttling" : "A smaller SKU is enough"}: <b>F${recommended}</b>` +
+        ` <span class="muted">· ${diff > 0 ? "+" : "−"}${money(Math.abs(diff))}/mo pay-as-you-go</span></span>` +
+        `<button class="btn primary" data-apply-sku="${recommended}">Switch to F${recommended}</button>`;
+    }
+
+    // meters
+    const meter = (label, sub, v, arr, stateIdx, tab) => {
+      const o = above(arr, 1), over = v > 1;
+      const color = over ? `var(${STATE_VARS[stateIdx]})` : v > 0.8 ? "var(--s-delay)" : "var(--faint)";
+      const note = over ? `${tpDur(o.count)} over · ${range(o)}` : v > 0 ? `peak at ${timeLabel(argmax(arr))}` : "no load";
+      return `<button class="meter ${over ? "over" : ""}" data-tab="${tab}" title="Show on the chart">
+        <span class="m-label">${label}<small>${sub}</small></span>
+        <span class="m-track"><span class="m-fill" style="width:${meterPos(v)}%;background:${color}"></span><span class="m-tick"></span></span>
+        <span class="m-val" style="${over ? `color:${color}` : ""}">${pct(v)}<small>${note}</small></span>
+      </button>`;
+    };
+    $("summary").innerHTML = `
+      <div class="verdict">
+        <div class="v-status"><i class="dot" style="background:var(${STATE_VARS[w]})"></i>${STATE_NAMES[w]}</div>
+        <h2>${headline}</h2>
+        <p>${detail}</p>
+        <div class="v-rec">${rec}</div>
+      </div>
+      <div class="meters">
+        <div class="m-head"><span>Peak over the horizon</span><span class="m-scale"><span>0</span><span>100%</span><span>∞</span></span><span></span></div>
+        ${meter("Utilization", "smoothed usage, per 30 s", s.peakUtil, result.util, 1, "util")}
+        ${meter("Interactive delay", "future use · 10 min", s.peakDelay, result.delayPct, 2, "throttle")}
+        ${meter("Interactive rejection", "future use · 60 min", s.peakIntReject, result.intRejectPct, 3, "throttle")}
+        ${meter("Background rejection", "future use · 24 h", s.peakBgReject, result.bgRejectPct, 4, "throttle")}
+      </div>`;
+
+    $("crumbName").textContent = state.name || "Custom scenario";
+  }
+
+  // ── Chart ───────────────────────────────────────────────
+  let chart;
+  function chartData() {
+    const n = result.n, cap = result.cap;
+    const labels = Array.from({ length: n }, (_, i) => timeLabel(i, true));
+    const asPct = true;
+    const scale = (arr) => Array.from(arr, (v) => (asPct ? (v / cap) * 100 : v));
+    const line = (label, data, color, extra) => Object.assign({
+      type: "line", label, data, borderColor: color, backgroundColor: color, borderWidth: 1.5,
+      pointRadius: 0, pointHoverRadius: 3, tension: 0, fill: false,
+    }, extra || {});
+    const flat = (v) => Array(n).fill(v);
+    const cInter = cssVar("--c-inter"), cBack = cssVar("--c-back"), cCap = cssVar("--c-cap");
+    const sD = cssVar("--s-delay"), sI = cssVar("--s-intrej"), sB = cssVar("--s-bgrej"), sO = cssVar("--s-over");
+
+    if (state.tab === "util") {
+      return {
+        labels, yTitle: asPct ? "% of capacity" : "CU·s per 30 s", pctAxis: asPct,
+        datasets: [
+          line("Background (smoothed)", scale(result.smoothedBack), cBack, { fill: "origin", backgroundColor: cBack + "55", stack: "u", stepped: true }),
+          line("Interactive (smoothed)", scale(result.smoothedInter), cInter, { fill: "-1", backgroundColor: cInter + "55", stack: "u", stepped: true }),
+          line("Capacity", flat(asPct ? 100 : cap), cCap, { borderDash: [4, 4], borderWidth: 1, stack: "cap" }),
+        ].concat(state.showRaw ? [
+          line("Background without smoothing", scale(rawBack), cBack, { borderWidth: 1.5, borderDash: [2, 2], stack: "raw", stepped: true }),
+        ] : []),
+        stacked: true,
+      };
+    }
+    if (state.tab === "throttle") {
+      const toPct = (a) => Array.from(a, (v) => v * 100);
+      return {
+        labels, yTitle: "% of future capacity", pctAxis: true,
+        datasets: [
+          line("Interactive delay (10 min)", toPct(result.delayPct), sD),
+          line("Interactive rejection (60 min)", toPct(result.intRejectPct), sI),
+          line("Background rejection (24 h)", toPct(result.bgRejectPct), sB),
+          line("Throttling threshold", flat(100), cCap, { borderDash: [4, 4], borderWidth: 1 }),
+        ].concat(state.surge.on ? [line("Surge protection threshold", flat(+state.surge.reject), sB, { borderDash: [2, 3], borderWidth: 1 })] : []),
+      };
+    }
+    return {
+      labels, yTitle: "CU·s", pctAxis: false,
+      datasets: [
+        line("Cumulative carryforward", Array.from(result.carry), sO, { fill: "origin", backgroundColor: sO + "40" }),
+        { type: "bar", label: "Added (overage)", data: Array.from(result.add), backgroundColor: sI, barPercentage: 1, categoryPercentage: 1 },
+        { type: "bar", label: "Burndown", data: Array.from(result.burndown, (v) => -v), backgroundColor: cssVar("--s-ok"), barPercentage: 1, categoryPercentage: 1 },
+        line("10 min of capacity (delay starts)", flat(result.cap * 20), sD, { borderDash: [4, 4], borderWidth: 1 }),
+      ].concat(state.overage.on ? [{ type: "bar", label: "Paid as overage", data: Array.from(result.overageBilled), backgroundColor: cssVar("--accent-2"), barPercentage: 1, categoryPercentage: 1 }] : []),
     };
   }
 
-  // Format value as integer
-  function formatValue(v) { return Math.round(v); }
-  // Format value as percent string
-  function formatPercent(v) { return Math.round(v * 100) + " %"; }
-
-  // Return CSS class for policy text
-  function getPolicyClass(txt) {
-    if (txt === "Overage") return "pol-over";
-    if (txt === "Delay") return "pol-delay";
-    if (txt === "Int. Rejection") return "pol-intrej";
-    if (txt === "Back. Rejection") return "pol-backrej";
-    return "";
+  function renderChart() {
+    const d = chartData();
+    const grid = cssVar("--grid"), muted = cssVar("--muted"), text = cssVar("--text");
+    Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+    Chart.defaults.font.size = 11;
+    Chart.defaults.color = muted;
+    const cfg = {
+      type: "line",
+      data: { labels: d.labels, datasets: d.datasets },
+      options: {
+        animation: false, responsive: true, maintainAspectRatio: false, normalized: true,
+        interaction: { mode: "index", intersect: false },
+        plugins: {
+          legend: { position: "top", align: "end", labels: { boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "circle", color: muted } },
+          tooltip: {
+            backgroundColor: cssVar("--panel-2"), borderColor: cssVar("--border-2"), borderWidth: 1,
+            titleColor: text, bodyColor: text, padding: 10, cornerRadius: 8, boxPadding: 4,
+            callbacks: {
+              label: (c) => ` ${c.dataset.label}: ${d.pctAxis ? nf0.format(c.raw) + "%" : compact(c.raw)}`,
+              afterBody: (items) => {
+                const i = items[0].dataIndex;
+                return result.state[i] ? ["", "Status: " + STATE_NAMES[result.state[i]]] : [];
+              },
+            },
+          },
+        },
+        scales: {
+          x: { grid: { display: false }, border: { color: grid }, ticks: { maxTicksLimit: Math.max(3, Math.floor(($("chart").parentElement.clientWidth || 800) / 110)), maxRotation: 0, autoSkip: true, callback(v) { return this.getLabelForValue(v).replace(/:\d\d$/, ""); } } },
+          y: {
+            stacked: !!d.stacked, beginAtZero: true, grid: { color: grid }, border: { display: false },
+            title: { display: true, text: d.yTitle, color: muted },
+            ticks: { callback: (v) => (d.pctAxis ? v + "%" : compact(v)) },
+          },
+        },
+        onClick: (_, els) => { if (els.length) { state.page = Math.floor(els[0].index / PAGE); highlight = els[0].index; state.tableOpen = true; renderMatrix(); $("matrix").scrollIntoView({ behavior: "smooth", block: "nearest" }); } },
+      },
+    };
+    // the capacity line must not be stacked on the usage
+    if (d.stacked) cfg.options.scales.y.stacked = true;
+    if (chart) chart.destroy();
+    chart = new Chart($("chart"), cfg);
+    renderRawNote();
+    renderStrip();
   }
 
-  // Update the capacity info display
-  function updateCapacityInfoDisplay(metrics) {
-    capInfoElement.innerHTML = `
-      <span><b>${formatValue(metrics.perSecond)}</b> CU/s</span>
-      <span class="cap-dot">·</span>
-      <span><b>${formatValue(metrics.per30Seconds)}</b> CU/30s</span>
-      <span class="cap-dot">·</span>
-      <span><b>${formatValue(metrics.per10Minutes)}</b> CU/10min</span>
-      <span class="cap-dot">·</span>
-      <span><b>${formatValue(metrics.perHour)}</b> CU/h</span>
-    `;
+  function renderRawNote() {
+    const el = $("rawNote");
+    if (state.tab !== "util" || !state.showRaw) { el.hidden = true; return; }
+    const cap = result.cap;
+    let rawPeak = 0, smPeak = 0;
+    for (let i = 0; i < result.n; i++) { rawPeak = Math.max(rawPeak, rawBack[i]); smPeak = Math.max(smPeak, result.smoothedBack[i]); }
+    const need = E.SKUS.find((k) => rawPeak <= k * 30);
+    el.hidden = false;
+    el.innerHTML = rawPeak
+      ? `Without smoothing, background jobs would peak at <b>${pct(rawPeak / cap)}</b> of F${state.sku}` +
+        (rawPeak > cap ? ` (it would take <b>${need ? "F" + need : "more than F8192"}</b> to run them at full speed)` : "") +
+        `. Smoothed over 24 h they never exceed <b>${pct(smPeak / cap)}</b>.` +
+        ` The smoothed curve starts when each job <b>ends</b> (Fabric reports a background operation at completion), so it is shifted by the job's duration, and keeps weighing on the capacity for 24 h after that.`
+      : "No background job in this scenario.";
   }
 
-  // Render the main table with all metrics and inputs
-  function renderTable(metrics) {
-    const {
-      timeLabels,
-      interactiveCUs,
-      backgroundCUs,
-      backgroundCUsSmoothed,
-      totalCUs,
-      totalCUsWithCarry,
-      providedCUs,
-      percentUsage,
-      percentUsageInclCarry,
-      overage,
-      carryForward,
-      burndown,
-      policyText
-    } = metrics;
+  function renderStrip() {
+    const c = $("strip"), w = c.clientWidth || 600;
+    const dpr = window.devicePixelRatio || 1;
+    c.width = Math.round(w * dpr); c.height = Math.round(8 * dpr);
+    const ctx = c.getContext("2d");
+    ctx.clearRect(0, 0, c.width, c.height);
+    const colors = STATE_VARS.map(cssVar);
+    const n = result.n, step = c.width / n;
+    let i = 0;
+    while (i < n) {
+      const st = result.state[i]; let j = i;
+      while (j < n && result.state[j] === st) j++;
+      if (st) { ctx.fillStyle = colors[st]; ctx.fillRect(Math.floor(i * step), 0, Math.ceil((j - i) * step), c.height); }
+      i = j;
+    }
+    // align strip with the chart area
+    if (chart && chart.chartArea) {
+      const area = chart.chartArea;
+      const wrap = $("strip").parentElement;
+      wrap.style.paddingLeft = (area.left + 6) + "px";
+      wrap.style.paddingRight = (chart.width - area.right + 14) + "px";
+    }
+  }
 
-    let html = "<thead><tr><th>Metric</th>" +
-      timeLabels.map(t => `<th>${t}</th>`).join("") +
-      "</tr></thead><tbody>";
+  // ── Operations list ─────────────────────────────────────
+  function opTotal(op) {
+    const runs = op.repeatMin > 0 ? Math.max(1, Math.ceil((state.n / 2 - (((E.hhmmToMin(op.start) - E.hhmmToMin(state.start)) % 1440 + 1440) % 1440)) / op.repeatMin)) : 1;
+    return (+op.cu || 0) * (+op.durationMin || 0) / 60 * runs; // CU-hours
+  }
+  function renderOps() {
+    $("opsCount").textContent = state.ops.length || "";
+    if (!state.ops.length) {
+      $("opsList").innerHTML = `<div class="empty">No operation yet. Add one, or type CU·s values in the table below.</div>`;
+      return;
+    }
+    $("opsList").innerHTML = state.ops.map((o) => `
+      <div class="op ${o.enabled === false ? "off" : ""}" data-id="${o.id}">
+        <input type="checkbox" data-f="enabled" ${o.enabled === false ? "" : "checked"} title="Include in simulation" />
+        <input class="cell" data-f="name" value="${esc(o.name)}" placeholder="Operation name" />
+        <button type="button" class="kind-pill ${o.kind === "background" ? "bg" : "int"}" data-kind="1" title="Click to switch type"><i class="dot"></i>${o.kind === "background" ? "Background" : "Interactive"}</button>
+        <input class="cell" type="time" data-f="start" value="${esc(o.start)}" />
+        <span class="unit-cell"><input class="cell num" type="number" min="0.5" step="0.5" data-f="durationMin" value="${o.durationMin}" /><em>min</em></span>
+        <span class="unit-cell"><input class="cell num" type="number" min="0" step="any" data-f="cu" value="${o.cu}" /><em>CU</em></span>
+        <span class="unit-cell"><input class="cell num" type="number" min="0" step="5" data-f="repeatMin" value="${o.repeatMin || ""}" placeholder="—" /><em>min</em></span>
+        <span class="total" title="CU-hours over the horizon">${compact(opTotal(o))} CU·h</span>
+        <button class="icon-btn del" data-del="${o.id}" title="Delete" aria-label="Delete">${ICON.x}</button>
+      </div>`).join("");
+  }
 
-    // Helper to render a row
-    function renderRow(label, kind, data, dataStr) {
-      html += `<tr><th>${label}</th>`;
-      for (let i = 0; i < state.nPoints; i++) {
-        if (kind === "input-inter" || kind === "input-back") {
-          const valStr = (dataStr[i] !== undefined) ? dataStr[i] : "";
-          const inputKind = kind === "input-inter" ? "inter" : "back";
-          html += `<td><input class="input-small" data-kind="${inputKind}" data-idx="${i}" value="${valStr}"></td>`;
+  function onOpsInput(e) {
+    const row = e.target.closest(".op"); if (!row) return;
+    const op = state.ops.find((o) => o.id === row.dataset.id); if (!op) return;
+    const f = e.target.dataset.f; if (!f) return;
+    if (f === "enabled") op.enabled = e.target.checked;
+    else if (f === "name" || f === "kind" || f === "start") op[f] = e.target.value;
+    else op[f] = e.target.value === "" ? 0 : +e.target.value;
+    markCustom();
+    if (f === "enabled") row.classList.toggle("off", !op.enabled);
+    row.querySelector(".total").textContent = compact(opTotal(op)) + " CU·h";
+    if (f !== "name") schedule(); else save();
+  }
+
+  // ── Pricing ─────────────────────────────────────────────
+  function renderPricing() {
+    const r = PRICES.regions.find((x) => x.id === state.region) || PRICES.regions[0];
+    const cur = state.cur, s = state.sku;
+    const rate = r.payg[cur];
+    const hourly = rate * s, monthly = hourly * 730;
+    const r1 = r.r1y[cur] != null ? (r.r1y[cur] * s) / 12 : null;
+    const r3 = r.r3y[cur] != null ? (r.r3y[cur] * s) / 36 : null;
+    const save1 = r1 != null ? 1 - r1 / monthly : null;
+    const breakEven = r1 != null ? (r.r1y[cur] / (rate * 8760)) * 24 : null;
+    const simHours = state.n / 120;
+    const overCUh = result.summary.overageBilledCUs / 3600;
+    const overCost = overCUh * rate * (PRICES.overageMultiplier || 3);
+    const row = (l, sub, v, vsub) => `<div class="price-row"><div class="lbl">${l}${sub ? `<small>${sub}</small>` : ""}</div><div class="val">${v}${vsub ? `<small>${vsub}</small>` : ""}</div></div>`;
+
+    let html =
+      row(`Pay-as-you-go · F${s}`, `${money(rate, 4)} per CU-hour`, money(monthly) + " /mo", money(hourly, 2) + " per hour · 730 h") +
+      (r1 != null ? row("Reserved · 1 year", "", money(r1) + " /mo", `<span class="badge">−${Math.round(save1 * 100)}%</span> vs pay-as-you-go`) : row("Reserved · 1 year", "", "n/a", "not offered in this region")) +
+      (r3 != null && Math.abs(r.r3y[cur] - 3 * r.r1y[cur]) >= 1 ? row("Reserved · 3 years", "", money(r3) + " /mo", `<span class="badge">−${Math.round((1 - r3 / monthly) * 100)}%</span>`) : "") +
+      (breakEven != null ? row("Reservation break-even", "if you pause the capacity outside working hours", nf1.format(breakEven) + " h/day", "of runtime") : "") +
+      (state.overage.on ? row("Capacity overage", `${nf1.format(overCUh)} CU·h at ${PRICES.overageMultiplier || 3}× the PAYG rate`, money(overCost, 2)) : "");
+
+    if (recommended && recommended !== s) {
+      const rm = rate * recommended * 730;
+      const rr = r.r1y[cur] != null ? (r.r1y[cur] * recommended) / 12 : null;
+      html += `<div class="price-sep">Recommended F${recommended}</div>` +
+        row("Pay-as-you-go", "", money(rm) + " /mo", `${rm > monthly ? "+" : "−"}${money(Math.abs(rm - monthly))} vs F${s}`) +
+        (rr != null ? row("Reserved · 1 year", "", money(rr) + " /mo") : "");
+    }
+    $("pricing").innerHTML = html;
+    $("priceSource").textContent = `${r.name} · list prices of ${PRICES.retrievedAt}`;
+  }
+
+  // ── Matrix ──────────────────────────────────────────────
+  let highlight = -1;
+  const ROWS = [
+    { label: "Interactive input", input: "i", key: "demandInter", group: true },
+    { label: "Background input", input: "b", key: "demandBack" },
+    { label: "Rejected", get: (r, i) => r.rejectedInter[i] + r.rejectedBack[i], cls: (v) => (v > 0 ? "hot" : ""), when: () => result.summary.rejectedOps > 0 },
+    { label: "Interactive smoothed", key: "smoothedInter", group: true, detail: true },
+    { label: "Background smoothed", key: "smoothedBack", detail: true },
+    { label: "Total smoothed", key: "total", group: true },
+    { label: "Capacity", get: (r) => r.cap, detail: true },
+    { label: "Utilization", key: "util", pct: true },
+    { label: "Overage added", key: "add", group: true, detail: true },
+    { label: "Burndown", key: "burndown", detail: true },
+    { label: "Carryforward", key: "carry", group: true },
+    { label: "Capacity overage paid", key: "overageBilled", when: () => state.overage.on, detail: true },
+    { label: "Interactive delay %", key: "delayPct", pct: true, group: true },
+    { label: "Interactive rejection %", key: "intRejectPct", pct: true },
+    { label: "Background rejection %", key: "bgRejectPct", pct: true },
+    { label: "Surge protection", get: (r, i) => r.surgeActive[i], flag: true, when: () => state.surge.on },
+    { label: "Status", status: true },
+  ];
+
+  function renderMatrix() {
+    $("tableBody").hidden = !state.tableOpen;
+    $("tableToggle").innerHTML = ICON.next + "Timepoints";
+    $("tableToggle").setAttribute("aria-expanded", String(!!state.tableOpen));
+    $("allRows").checked = !!state.allRows;
+    $("tableTools").hidden = !state.tableOpen;
+    if (!state.tableOpen) return;
+    const n = result.n, pages = Math.ceil(n / PAGE);
+    state.page = Math.max(0, Math.min(pages - 1, state.page || 0));
+    const a = state.page * PAGE, b = Math.min(n, a + PAGE);
+    const nOv = Object.keys(state.manual.i).length + Object.keys(state.manual.b).length;
+    $("resetOv").hidden = !nOv;
+    $("resetOv").textContent = `Reset ${nOv} edited value${nOv > 1 ? "s" : ""}`;
+    $("pgLabel").textContent = `${timeLabel(a)} – ${timeLabel(b - 1, true)}  ·  ${state.page + 1}/${pages}`;
+    $("pgFirst").disabled = $("pgPrev").disabled = state.page === 0;
+    $("pgLast").disabled = $("pgNext").disabled = state.page >= pages - 1;
+
+    let html = "<thead><tr><th>Metric</th>";
+    for (let i = a; i < b; i++) html += `<th class="${i === highlight ? "hl" : ""}">${timeLabel(i, true)}</th>`;
+    html += "</tr></thead><tbody>";
+    for (const row of ROWS) {
+      if (row.when && !row.when()) continue;
+      if (row.detail && !state.allRows) continue;
+      html += `<tr class="${row.group ? "group-start" : ""} ${row.input ? "row-input" : ""}"><th>${row.label}</th>`;
+      for (let i = a; i < b; i++) {
+        const hl = i === highlight ? " hl" : "";
+        if (row.input) {
+          const ov = state.manual[row.input][i] != null;
+          const v = result[row.key][i];
+          html += `<td class="${hl}"><input class="${ov ? "ov" : ""}" data-m="${row.input}" data-i="${i}" inputmode="decimal" value="${v ? +v.toFixed(1) : ""}" title="${ov ? "Edited value — clear it to get the scenario value back" : "Value from the operations — type to override"}" /></td>`;
+        } else if (row.status) {
+          const st = result.state[i];
+          html += `<td class="${hl}">${st ? `<span class="st" style="color:var(${STATE_VARS[st]})"><i class="dot" style="background:var(${STATE_VARS[st]})"></i>${STATE_SHORT[st]}</span>` : ""}</td>`;
         } else {
-          if (label === "Policy (text)") {
-            const txt = data[i] || "";
-            html += `<td class="${getPolicyClass(txt)}">${txt}</td>`;
-          } else {
-            let cls = "";
-            let val = data[i];
-            if (kind === "pct" && val > 1) cls = "percent-high";
-            html += `<td class="${cls}">${kind === "pct" ? formatPercent(val) : (val ? formatValue(val) : "")}</td>`;
-          }
+          const v = row.get ? row.get(result, i) : result[row.key][i];
+          let cls = row.cls ? row.cls(v) : "";
+          let txt;
+          if (row.flag) txt = v ? "Active" : "";
+          else if (row.pct) { txt = v ? pct(v) : ""; if (v > 1) cls = "hot"; else if (v > 0.8) cls = "warm"; }
+          else txt = v ? compact(v) : "";
+          html += `<td class="${cls}${hl}">${txt}</td>`;
         }
       }
       html += "</tr>";
     }
-
-    // Render all rows
-    renderRow("Interactive CUs (input)", "input-inter", interactiveCUs, state.interactiveCUsStr);
-    renderRow("Background CUs (input)", "input-back", backgroundCUs, state.backgroundCUsStr);
-    renderRow("Background CUs (smoothed)", "val", backgroundCUsSmoothed);
-    renderRow("Total CUs (timepoint)", "val", totalCUs);
-    renderRow("Total CUs + overage", "val", totalCUsWithCarry);
-    renderRow("CUs provided (SKU/30s)", "val", providedCUs);
-    renderRow("% use", "pct", percentUsage);
-    renderRow("% use (incl. carryforward)", "pct", percentUsageInclCarry);
-    renderRow("Overage from timepoint", "val", overage);
-    renderRow("Carryforward CUs", "val", carryForward);
-    renderRow("Burndown CUs", "val", burndown);
-    renderRow("Policy (text)", "val", policyText);
-
-    html += "</tbody>";
-    tableElement.innerHTML = html;
+    $("matrix").innerHTML = html + "</tbody>";
   }
 
-  // Attach input event listeners to table inputs
-  function attachInputListeners() {
-    tableElement.querySelectorAll('input').forEach(input => {
-      input.addEventListener('input', e => {
-        const kind = e.target.dataset.kind;
-        const idx = +e.target.dataset.idx;
-        const s = e.target.value;
-        const v = s.trim() === "" ? 0 : +s;
-        if (kind === "inter") {
-          state.interactiveCUsStr[idx] = s;
-          state.interactiveCUs[idx] = isFinite(v) ? v : 0;
-        } else {
-          state.backgroundCUsStr[idx] = s;
-          state.backgroundCUs[idx] = isFinite(v) ? v : 0;
-        }
-        updateDerivedOnly();
-      });
+  // ── Render orchestration ────────────────────────────────
+  let timer;
+  function schedule(opts) {
+    clearTimeout(timer);
+    timer = setTimeout(() => renderAll(opts), 60);
+  }
+  function renderAll(opts) {
+    opts = opts || {};
+    run();
+    renderCapInfo();
+    renderSummary();
+    renderChart();
+    renderPricing();
+    if (opts.ops) renderOps();
+    if (!opts.keepMatrix) renderMatrix();
+    else refreshMatrixValues();
+    save();
+  }
+  // refresh the computed cells without destroying the input the user is typing in
+  function refreshMatrixValues() {
+    const focused = document.activeElement;
+    if (!focused || !focused.dataset || !focused.dataset.m) return renderMatrix();
+    const key = focused.dataset.m + ":" + focused.dataset.i;
+    const caret = focused.selectionStart, typed = focused.value;
+    renderMatrix();
+    const [m, i] = key.split(":");
+    const el = document.querySelector(`#matrix input[data-m="${m}"][data-i="${i}"]`);
+    if (el) { el.value = typed; el.focus(); try { el.setSelectionRange(caret, caret); } catch (e) { /* number inputs */ } }
+  }
+
+  function markCustom() {
+    if (state.preset !== "custom") { state.preset = "custom"; state.name = (state.name || "Scenario") + " (edited)"; }
+    $("preset").value = "custom";
+  }
+
+  // ── Events ──────────────────────────────────────────────
+  function bind() {
+    $("preset").addEventListener("change", (e) => {
+      state = fromPreset(e.target.value, { region: state.region, tab: state.tab, tableOpen: state.tableOpen, allRows: state.allRows });
+      history.replaceState(null, "", location.pathname + location.search);
+      syncControls(); renderAll({ ops: true });
+    });
+    $("sku").addEventListener("change", (e) => { state.sku = +e.target.value; markCustom(); renderAll(); });
+    $("startTime").addEventListener("change", (e) => { state.start = e.target.value || "00:00"; markCustom(); renderAll({ ops: true }); });
+    $("horizon").addEventListener("change", (e) => { state.n = +e.target.value; state.page = 0; markCustom(); renderAll({ ops: true }); });
+    $("optAdaptive").addEventListener("change", (e) => { state.smoothing = e.target.checked ? "adaptive" : "min"; renderAll(); });
+    $("optThrottle").addEventListener("change", (e) => { state.throttle = e.target.checked; renderAll(); });
+    $("optSurge").addEventListener("change", (e) => { state.surge.on = e.target.checked; syncControls(); renderAll(); });
+    $("surgeReject").addEventListener("input", (e) => { state.surge.reject = Math.max(1, Math.min(100, +e.target.value || 80)); schedule(); });
+    $("surgeRecover").addEventListener("input", (e) => { state.surge.recover = Math.max(1, Math.min(100, +e.target.value || 60)); schedule(); });
+    $("optOverage").addEventListener("change", (e) => { state.overage.on = e.target.checked; syncControls(); renderAll(); });
+    $("overageLimit").addEventListener("input", (e) => { state.overage.limit = Math.max(0, +e.target.value || 0); schedule(); });
+    $("region").addEventListener("change", (e) => { state.region = e.target.value; renderPricing(); save(); });
+    $("optRaw").addEventListener("change", (e) => { state.showRaw = e.target.checked; renderChart(); save(); });
+    $("chartTabs").addEventListener("click", (e) => {
+      const t = e.target.dataset.tab; if (!t) return;
+      state.tab = t; syncControls(); renderChart(); save();
+    });
+
+    $("summary").addEventListener("click", (e) => {
+      const ap = e.target.closest("[data-apply-sku]");
+      if (ap) { state.sku = +ap.dataset.applySku; markCustom(); syncControls(); renderAll(); return; }
+      const m = e.target.closest(".meter");
+      if (m) { state.tab = m.dataset.tab; syncControls(); renderChart(); save(); $("chart").scrollIntoView({ behavior: "smooth", block: "center" }); }
+    });
+    $("opsList").addEventListener("input", onOpsInput);
+    $("opsList").addEventListener("change", (e) => { if (e.target.type === "checkbox" || e.target.tagName === "SELECT") onOpsInput(e); });
+    $("opsList").addEventListener("click", (e) => {
+      const pill = e.target.closest("[data-kind]");
+      if (pill) {
+        const op = state.ops.find((o) => o.id === pill.closest(".op").dataset.id);
+        op.kind = op.kind === "background" ? "interactive" : "background";
+        markCustom(); renderAll({ ops: true }); return;
+      }
+      const delBtn = e.target.closest("[data-del]"); const id = delBtn && delBtn.dataset.del; if (!id) return;
+      state.ops = state.ops.filter((o) => o.id !== id); markCustom(); renderAll({ ops: true });
+    });
+    $("addOpBtn").addEventListener("click", () => {
+      state.ops.push({ id: newId(), enabled: true, name: "New operation", kind: "interactive", start: state.start, durationMin: 10, cu: Math.max(1, state.sku / 2), repeatMin: 0 });
+      markCustom(); renderAll({ ops: true });
+      const rows = $("opsList").querySelectorAll(".op .cell[data-f=name]");
+      const last = rows[rows.length - 1]; if (last) { last.focus(); last.select(); }
+    });
+
+    $("matrix").addEventListener("input", (e) => {
+      const m = e.target.dataset.m; if (!m) return;
+      const i = +e.target.dataset.i, s = e.target.value.replace(",", ".").trim();
+      if (s === "" || !isFinite(+s)) delete state.manual[m][i]; else state.manual[m][i] = +s;
+      markCustom(); schedule({ keepMatrix: true });
+    });
+    // leaving a cell shows the value actually used (scenario value when cleared)
+    $("matrix").addEventListener("change", (e) => { if (e.target.dataset.m) setTimeout(renderMatrix, 80); });
+    $("resetOv").addEventListener("click", () => { state.manual = { i: {}, b: {} }; renderAll(); });
+    $("pgFirst").addEventListener("click", () => { state.page = 0; renderMatrix(); });
+    $("pgPrev").addEventListener("click", () => { state.page--; renderMatrix(); });
+    $("pgNext").addEventListener("click", () => { state.page++; renderMatrix(); });
+    $("pgLast").addEventListener("click", () => { state.page = 1e9; renderMatrix(); });
+
+    $("shareBtn").addEventListener("click", async () => {
+      const url = location.origin + location.pathname + "#s=" + encode(state);
+      history.replaceState(null, "", url);
+      try { await navigator.clipboard.writeText(url); toast("Link copied to clipboard"); }
+      catch (e) { toast("Link is in the address bar"); }
+    });
+    $("csvBtn").addEventListener("click", exportCsv);
+    $("tableToggle").addEventListener("click", () => { state.tableOpen = !state.tableOpen; renderMatrix(); save(); });
+    $("allRows").addEventListener("change", (e) => { state.allRows = e.target.checked; renderMatrix(); save(); });
+    $("menuBtn").addEventListener("click", () => $("sidebar").classList.toggle("open"));
+    window.addEventListener("resize", () => { clearTimeout(timer); timer = setTimeout(renderStrip, 100); });
+    window.addEventListener("hashchange", () => {
+      if (/s=/.test(location.hash)) { state = loadState(); syncControls(); renderAll({ ops: true }); }
     });
   }
 
-  // Update only derived values in the table (not inputs)
-  function updateDerivedOnly() {
-    const metrics = computeMetrics();
-    updateTableDerived(metrics);
-    renderChart(metrics);
-  }
-
-  // Update only the derived rows in the table (not input rows)
-  function updateTableDerived(metrics) {
-    const {
-      backgroundCUsSmoothed,
-      totalCUs,
-      totalCUsWithCarry,
-      providedCUs,
-      percentUsage,
-      percentUsageInclCarry,
-      overage,
-      carryForward,
-      burndown,
-      policyText
-    } = metrics;
-
-    const rows = tableElement.querySelectorAll('tbody tr');
-    const sets = [
-      backgroundCUsSmoothed,
-      totalCUs,
-      totalCUsWithCarry,
-      providedCUs,
-      percentUsage,
-      percentUsageInclCarry,
-      overage,
-      carryForward,
-      burndown,
-      policyText
+  function exportCsv() {
+    const r = result, cols = [
+      ["time", (i) => timeLabel(i, true)],
+      ["interactive_demand_cus", (i) => r.demandInter[i]], ["background_demand_cus", (i) => r.demandBack[i]],
+      ["rejected_cus", (i) => r.rejectedInter[i] + r.rejectedBack[i]],
+      ["interactive_smoothed_cus", (i) => r.smoothedInter[i]], ["background_smoothed_cus", (i) => r.smoothedBack[i]],
+      ["total_smoothed_cus", (i) => r.total[i]], ["capacity_cus", () => r.cap], ["utilization", (i) => r.util[i]],
+      ["overage_added_cus", (i) => r.add[i]], ["burndown_cus", (i) => r.burndown[i]], ["carryforward_cus", (i) => r.carry[i]],
+      ["overage_billed_cus", (i) => r.overageBilled[i]],
+      ["interactive_delay_pct", (i) => r.delayPct[i]], ["interactive_rejection_pct", (i) => r.intRejectPct[i]],
+      ["background_rejection_pct", (i) => r.bgRejectPct[i]], ["status", (i) => STATE_NAMES[r.state[i]]],
     ];
-    const kinds = ["val", "val", "val", "val", "pct", "pct", "val", "val", "val", "text"];
-    const offset = 2; // skip input rows
-
-    for (let r = 0; r < sets.length; r++) {
-      const cells = rows[offset + r].querySelectorAll('td');
-      for (let i = 0; i < cells.length; i++) {
-        const v = sets[r][i];
-        if (kinds[r] === "pct") {
-          cells[i].textContent = v ? formatPercent(v) : "";
-          cells[i].classList.toggle("percent-high", v > 1);
-        } else if (kinds[r] === "text") {
-          const txt = v || "";
-          cells[i].textContent = txt;
-          cells[i].className = getPolicyClass(txt);
-        } else {
-          cells[i].textContent = v ? formatValue(v) : "";
-          cells[i].classList.remove("percent-high");
-        }
-      }
-    }
+    const fmt = (v) => (typeof v === "number" ? +v.toFixed(4) : `"${String(v).replace(/"/g, '""')}"`);
+    const lines = [cols.map((c) => c[0]).join(",")];
+    for (let i = 0; i < r.n; i++) lines.push(cols.map((c) => fmt(c[1](i))).join(","));
+    const blob = new Blob([lines.join("\n")], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `fabric-capacity-F${state.sku}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
-  // Render the chart using Chart.js
-  function renderChart(metrics) {
-    const {
-      timeLabels,
-      interactiveCUs,
-      backgroundCUsSmoothed,
-      providedCUs,
-      per30Seconds,
-      per10Minutes
-    } = metrics;
-    const mode = modeInput.value;
-    const labels = timeLabels;
-    const dataBack = mode === "pct"
-      ? backgroundCUsSmoothed.map((v, i) => providedCUs[i] ? v / providedCUs[i] * 100 : 0)
-      : backgroundCUsSmoothed;
-    const dataInter = mode === "pct"
-      ? interactiveCUs.map((v, i) => providedCUs[i] ? v / providedCUs[i] * 100 : 0)
-      : interactiveCUs;
-
-    const overLimit = mode === "pct" ? 100 : per30Seconds;
-    const delayLimit = mode === "pct" ? (per10Minutes / per30Seconds) * 100 : per10Minutes;
-    const rejectIntLimit = mode === "pct" ? (6 * per10Minutes / per30Seconds) * 100 : 6 * per10Minutes;
-    const rejectBackLimit = mode === "pct" ? (24 * 6 * per10Minutes / per30Seconds) * 100 : 24 * 6 * per10Minutes;
-
-    const maxVal = Math.max(...dataBack.concat(dataInter));
-    const showDelay = maxVal > overLimit;
-    const showIntReject = maxVal > rejectIntLimit;
-    const showBackReject = maxVal > rejectBackLimit;
-
-    const ctx = document.getElementById('chart').getContext('2d');
-    if (chartInstance) chartInstance.destroy();
-    chartInstance = new Chart(ctx, {
-      data: {
-        labels,
-        datasets: [
-          {
-            type: 'bar',
-            label: 'Background CUs (smoothed)',
-            data: dataBack,
-            backgroundColor: 'rgba(30,144,255,0.6)',
-            stack: 'stack1'
-          },
-          {
-            type: 'bar',
-            label: 'Interactive CUs',
-            data: dataInter,
-            backgroundColor: 'rgba(255,99,132,0.6)',
-            stack: 'stack1'
-          },
-          {
-            type: 'line',
-            label: 'Overage limit',
-            data: Array(labels.length).fill(overLimit),
-            borderColor: getComputedStyle(document.documentElement).getPropertyValue('--over').trim(),
-            borderWidth: 3,
-            fill: false,
-            pointRadius: 0
-          },
-          ...(showDelay ? [{
-            type: 'line',
-            label: 'Interactive delay limit',
-            data: Array(labels.length).fill(delayLimit),
-            borderColor: getComputedStyle(document.documentElement).getPropertyValue('--delay').trim(),
-            borderWidth: 1,
-            fill: false,
-            pointRadius: 0
-          }] : []),
-          ...(showIntReject ? [{
-            type: 'line',
-            label: 'Interactive rejection limit',
-            data: Array(labels.length).fill(rejectIntLimit),
-            borderColor: getComputedStyle(document.documentElement).getPropertyValue('--intrej').trim(),
-            borderWidth: 1,
-            fill: false,
-            pointRadius: 0
-          }] : []),
-          ...(showBackReject ? [{
-            type: 'line',
-            label: 'Background rejection limit',
-            data: Array(labels.length).fill(rejectBackLimit),
-            borderColor: getComputedStyle(document.documentElement).getPropertyValue('--backrej').trim(),
-            borderWidth: 1,
-            fill: false,
-            pointRadius: 0
-          }] : [])
-        ]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: { position: 'bottom' },
-          tooltip: {
-            callbacks: {
-              label: (context) => {
-                const raw = Math.round(context.raw);
-                return `${context.dataset.label}: ${mode === "pct" ? raw + " %" : raw + " CUs"}`;
-              }
-            }
-          }
-        },
-        scales: {
-          x: { stacked: true, display: true },
-          y: {
-            stacked: true,
-            beginAtZero: true,
-            title: { display: true, text: mode === "pct" ? "%" : "CUs" }
-          }
-        }
-      }
-    });
+  let toastTimer;
+  function toast(msg) {
+    const t = $("toast"); t.textContent = msg; t.classList.add("on");
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), 1800);
   }
 
-  // Main render function
-  function render() {
-    const metrics = computeMetrics();
-    updateCapacityInfoDisplay(metrics);
-    renderTable(metrics);
-    attachInputListeners();
-    renderChart(metrics);
-  }
-
-  // Event listeners for controls
-  skuInput.addEventListener('change', () => {
-    state.skuCapacityPerSecond = +skuInput.value;
-    render();
-  });
-  startTimeInput.addEventListener('change', () => {
-    state.startTime = startTimeInput.value;
-    render();
-  });
-  nPointsInput.addEventListener('change', () => {
-    const n = Math.max(10, Math.min(2880, +nPointsInput.value || 60));
-    state.nPoints = n;
-    initInputs();
-    render();
-  });
-  modeInput.addEventListener('change', () => { updateDerivedOnly(); });
-
-
-  // Initial setup
-  initInputs();
-  render();
+  // ── Boot ────────────────────────────────────────────────
+  fillStatic();
+  paintIcons();
+  syncControls();
+  bind();
+  renderAll({ ops: true });
 })();
