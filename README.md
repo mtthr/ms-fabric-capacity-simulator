@@ -2,7 +2,7 @@
 
 A static web tool that simulates how a **Microsoft Fabric capacity** absorbs a workload: smoothing, carryforward, burndown, throttling stages, and what each F SKU costs.
 
-No build, no backend: open `index.html` or publish the repository with GitHub Pages.
+No build, no backend: open `index.html`.
 
 ## Features
 
@@ -61,12 +61,6 @@ npm test                # engine unit tests (node:test)
 
 Opening `index.html` directly from disk also works: every dependency (Chart.js 4.6.3, Inter font) is vendored in `assets/`.
 
-## Publish on GitHub Pages
-
-1. **Settings → Pages → Build and deployment → Source: GitHub Actions**.
-2. Push to `main`: the **Test & deploy to GitHub Pages** workflow runs the tests and publishes the site at `https://<owner>.github.io/ms-fabric-capacity-simulator/`.
-
-On GitHub Free the repository must be public (Pages on a private repository needs Pro, Team or Enterprise).
 
 ## Project layout
 
